@@ -10,7 +10,7 @@ from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.sessions import SessionRecord
-from evbot.domain.signals import FilterResult, Signal, SignalMetrics, Verdict
+from evbot.domain.signals import FilterResult, ReasonCode, Signal, SignalMetrics, Verdict
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.strategy.evaluator import MarketContext
 from tests.fixtures.market import AS_OF, BACKWARDATED, EVENT, MONTHLIES, build_chain
@@ -44,17 +44,28 @@ def record(kind: ScanKind = ScanKind.SCHEDULED, started: datetime = STARTED) -> 
     )
 
 
-def test_round_trip_is_exact(tmp_path: Path) -> None:
+def without_thresholds(scan: ScanRecord) -> ScanRecord:
+    """Thresholds come from config and are not stored per row."""
+    signals = tuple(
+        replace(s, filters=tuple(replace(f, threshold=None) for f in s.filters))
+        for s in scan.signals
+    )
+    return replace(scan, signals=signals)
+
+
+def test_round_trip_is_exact_but_for_thresholds(tmp_path: Path) -> None:
     repository = JsonlTradeRepository(tmp_path)
 
     repository.save_scan(record())
 
-    assert repository.scans_on(NY_DAY) == (record(),)
+    assert repository.scans_on(NY_DAY) == (without_thresholds(record()),)
 
 
 def test_signal_with_infinite_spread_and_no_metrics_round_trips(tmp_path: Path) -> None:
     metrics = SignalMetrics(2_000_000, 1.5, -0.01)
-    wide = FilterResult("liquidity", True, None, None, detail="front_spread_pct=inf")
+    wide = FilterResult(
+        "liquidity", True, None, None, numbers=(("front_spread_pct", float("inf")),)
+    )
     signal = Signal(EVENT, AS_OF, metrics, (wide,), Verdict.AVOID, spread=None)
     scan = ScanRecord(ScanKind.PREVIEW, STARTED, STARTED, (signal,))
     repository = JsonlTradeRepository(tmp_path)
@@ -91,7 +102,7 @@ def test_a_day_without_scans_is_empty(tmp_path: Path) -> None:
     assert JsonlTradeRepository(tmp_path).scans_on(NY_DAY) == ()
 
 
-def test_signal_lines_carry_flat_fields_for_tools(tmp_path: Path) -> None:
+def test_signal_lines_keep_no_copies_or_derivable_fields(tmp_path: Path) -> None:
     repository = JsonlTradeRepository(tmp_path)
 
     repository.save_scan(record())
@@ -103,8 +114,19 @@ def test_signal_lines_carry_flat_fields_for_tools(tmp_path: Path) -> None:
     assert signal_line["type"] == "signal"
     assert signal_line["symbol"] == "AAPL"
     assert signal_line["verdict"] == "recommended"
-    assert signal_line["front_open_interest"] == 1000
-    assert signal_line["back_days"] == 28
+    for dropped in (
+        "front_spread_pct",
+        "front_open_interest",
+        "back_spread_pct",
+        "back_open_interest",
+        "back_days",
+        "debit_mid",
+        "failed",
+    ):
+        assert dropped not in signal_line
+    assert all("threshold" not in f for f in signal_line["filters"])
+    liquidity = next(f for f in signal_line["filters"] if f["name"] == "liquidity")
+    assert liquidity["numbers"]["front_open_interest"] == 1000
     assert signal_line["prices"]["debit_mid"] > 0
     assert signal_line["prices"]["front"]["quoted_at"].endswith("-05:00")
 
@@ -249,3 +271,74 @@ def test_auditing_some_symbols_again_keeps_the_other_symbols_prints(tmp_path: Pa
     path = tmp_path / "calendar_prints" / "date=2026-11-09.jsonl"
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     assert sorted((row["symbol"], row["size"]) for row in rows) == [("AAPL", 2), ("MSFT", 1)]
+
+
+def test_a_reason_code_and_numbers_round_trip(tmp_path: Path) -> None:
+    reason = FilterResult(
+        "market_data",
+        False,
+        None,
+        None,
+        detail="AAPL: no fresh option quotes (3 stale dropped)",
+        code=ReasonCode.NO_FRESH_QUOTES,
+        numbers=(("stale_quotes_dropped", 3.0),),
+    )
+    signal = Signal(EVENT, AS_OF, None, (reason,), Verdict.AVOID, spread=None)
+    repo = JsonlTradeRepository(tmp_path)
+
+    repo.save_scan(ScanRecord(ScanKind.PREVIEW, STARTED, STARTED, (signal,)))
+
+    (loaded,) = repo.scans_on(NY_DAY)[0].signals
+    assert loaded.filters == (reason,)
+
+
+def test_a_signal_line_in_the_old_format_still_loads(tmp_path: Path) -> None:
+    folder = tmp_path / "date=2026-11-09"
+    folder.mkdir()
+    scan_line = {
+        "type": "scan",
+        "kind": "scheduled",
+        "started_at": STARTED.isoformat(),
+        "finished_at": STARTED.isoformat(),
+        "entry_deadline": None,
+    }
+    old_signal = {
+        "type": "signal",
+        "symbol": "AAPL",
+        "report_date": "2026-11-20",
+        "timing": "bmo",
+        "as_of": AS_OF.isoformat(),
+        "verdict": "avoid",
+        "avg_volume_30d": None,
+        "iv30_rv30": None,
+        "term_slope": None,
+        "front_spread_pct": None,
+        "front_open_interest": None,
+        "back_spread_pct": None,
+        "back_open_interest": None,
+        "back_days": None,
+        "debit_mid": None,
+        "failed": ["market_data"],
+        "filters": [
+            {
+                "name": "market_data",
+                "passed": False,
+                "value": None,
+                "threshold": None,
+                "detail": "AAPL: no option contracts available",
+            }
+        ],
+        "spread": None,
+    }
+    (folder / "scheduled_202500.jsonl").write_text(
+        json.dumps(scan_line) + "\n" + json.dumps(old_signal) + "\n", encoding="utf-8"
+    )
+
+    (signal,) = JsonlTradeRepository(tmp_path).scans_on(NY_DAY)[0].signals
+
+    (reason,) = signal.filters
+    assert (reason.detail, reason.code, reason.numbers) == (
+        "AAPL: no option contracts available",
+        None,
+        (),
+    )

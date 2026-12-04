@@ -44,7 +44,7 @@ from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.market_time import NEW_YORK
 from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.sessions import SessionRecord
-from evbot.domain.signals import Signal, Verdict
+from evbot.domain.signals import FilterResult, ReasonCode, Signal, Verdict
 from evbot.domain.snapshots import DataFeeds
 from evbot.ports.errors import BrokerError
 from evbot.scan_lock import ScanLock
@@ -433,13 +433,41 @@ def _row(signal: Signal) -> str:
     volume = f"{metrics.avg_volume_30d:,.0f}" if metrics else "-"
     ratio = f"{metrics.iv30_rv30:.2f}" if metrics else "-"
     slope = f"{metrics.term_slope:.5f}" if metrics else "-"
-    freshness = next((r.detail for r in signal.filters if r.name == QUOTE_FRESHNESS), "")
-    stale = freshness.partition("=")[2] or "-"
-    note = ", ".join(r.detail if metrics is None else r.name for r in signal.failed())
+    freshness = next((r for r in signal.filters if r.name == QUOTE_FRESHNESS), None)
+    dropped = dict(freshness.numbers).get("stale_quotes_dropped") if freshness else None
+    stale = "-" if dropped is None else f"{dropped:.0f}"
+    note = ", ".join(_reason_text(r, metrics is None) for r in signal.failed())
     return (
         f"{symbol:<8}{timing:<9}{signal.verdict.value:<13}{volume:>13}{ratio:>8}"
         f"{slope:>11}{stale:>7}  {note}"
     )
+
+
+# Display only: the records keep the codes.
+REASON_TEXT = {
+    ReasonCode.NO_FRONT_EXPIRY: "no expiry holds the report",
+    ReasonCode.NO_MONTHLY_BACK: "no standard monthly far enough after the front",
+    ReasonCode.MONTHLY_NOT_LISTED: "the monthly back is not in the chain",
+    ReasonCode.NO_COMMON_STRIKE: "no strike in both expiries",
+    ReasonCode.LOCKED_CONTRACT_UNQUOTED: "a locked contract has no fresh quote",
+    ReasonCode.REPORT_TIMING_UNKNOWN: "report timing not supplied",
+    ReasonCode.NO_CONTRACTS_NEAR_SPOT: "no contracts within strike range",
+    ReasonCode.NO_CONTRACTS_LISTED: "no option contracts available",
+    ReasonCode.NO_FRESH_QUOTES: "no fresh option quotes",
+    ReasonCode.MARKET_DATA_ERROR: "market data error",
+    ReasonCode.UNRELIABLE_QUOTES: "front quotes too wide for IV",
+    ReasonCode.METRICS_ERROR: "metrics could not be computed",
+}
+
+
+def _reason_text(result: FilterResult, without_metrics: bool) -> str:
+    """A failed check for the table: its detail when there is one (it is more precise),
+    else its code as short text, else its name."""
+    if without_metrics and result.detail:
+        return result.detail
+    if result.code is not None:
+        return REASON_TEXT[result.code]
+    return result.detail if without_metrics else result.name
 
 
 def format_summary(scan: ScanRecord, alpaca_requests: int, nasdaq_requests: int) -> str:

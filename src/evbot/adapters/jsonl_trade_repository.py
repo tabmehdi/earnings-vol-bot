@@ -22,6 +22,7 @@ from evbot.domain.sessions import SessionRecord
 from evbot.domain.signals import (
     FilterResult,
     LegPrices,
+    ReasonCode,
     Signal,
     SignalMetrics,
     SignalPrices,
@@ -30,9 +31,6 @@ from evbot.domain.signals import (
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position, SpreadCostEstimate
 from evbot.ports.errors import RepositoryError
-
-LIQUIDITY = "liquidity"
-
 
 NATURAL = "natural"  # the attempt field of a natural-price order
 
@@ -227,7 +225,6 @@ class JsonlTradeRepository:
     @classmethod
     def _signal_line(cls, signal: Signal) -> dict[str, Any]:
         metrics = signal.metrics
-        legs = _leg_liquidity(signal)
         return {
             "type": "signal",
             "symbol": signal.event.symbol,
@@ -238,21 +235,15 @@ class JsonlTradeRepository:
             "avg_volume_30d": metrics.avg_volume_30d if metrics else None,
             "iv30_rv30": metrics.iv30_rv30 if metrics else None,
             "term_slope": metrics.term_slope if metrics else None,
-            "front_spread_pct": legs.get("front_spread_pct"),
-            "front_open_interest": legs.get("front_open_interest"),
-            "back_spread_pct": legs.get("back_spread_pct"),
-            "back_open_interest": legs.get("back_open_interest"),
-            "back_days": signal.spread.back_days if signal.spread else None,
-            "debit_mid": signal.prices.debit_mid if signal.prices else None,
-            "failed": [result.name for result in signal.failed()],
             "prices": _prices_fields(signal.prices),
             "filters": [
                 {
                     "name": r.name,
                     "passed": r.passed,
                     "value": r.value,
-                    "threshold": r.threshold,
                     "detail": r.detail,
+                    "code": None if r.code is None else r.code.value,
+                    "numbers": dict(r.numbers),
                 }
                 for r in signal.filters
             ],
@@ -289,7 +280,15 @@ class JsonlTradeRepository:
             else None
         )
         filters = tuple(
-            FilterResult(f["name"], f["passed"], f["value"], f["threshold"], f["detail"])
+            FilterResult(
+                f["name"],
+                f["passed"],
+                f["value"],
+                None,  # thresholds come from config; older lines stored them per row
+                f["detail"],
+                None if f.get("code") is None else ReasonCode(f["code"]),
+                tuple(f.get("numbers", {}).items()),
+            )
             for f in line["filters"]
         )
         spread = None
@@ -318,12 +317,6 @@ def _leg(fields: dict[str, Any]) -> Leg:
         fields["multiplier"],
     )
     return Leg(contract, Side(fields["side"]))
-
-
-def _leg_liquidity(signal: Signal) -> dict[str, float | int]:
-    detail = next((r.detail for r in signal.filters if r.name == LIQUIDITY), "")
-    pairs = (item.split("=") for item in detail.split() if "=" in item)
-    return {key: int(value) if key.endswith("interest") else float(value) for key, value in pairs}
 
 
 def _time_text(moment: datetime | None) -> str | None:

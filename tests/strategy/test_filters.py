@@ -92,10 +92,12 @@ def test_liquidity_reports_spread_and_open_interest_of_both_legs() -> None:
     result = LiquidityFilter().describe(subject.chain, subject.spread)
 
     assert result.name == LIQUIDITY
-    assert "front_spread_pct=0.2609" in result.detail
-    assert "front_open_interest=317" in result.detail
-    assert "back_spread_pct=0.0952" in result.detail
-    assert "back_open_interest=9" in result.detail
+    numbers = dict(result.numbers)
+    assert numbers["front_spread_pct"] == pytest.approx(0.2609, abs=1e-4)
+    assert numbers["front_open_interest"] == 317
+    assert numbers["back_spread_pct"] == pytest.approx(0.0952, abs=1e-4)
+    assert numbers["back_open_interest"] == 9
+    assert result.detail == ""
 
 
 def test_liquidity_is_informational_and_never_fails() -> None:

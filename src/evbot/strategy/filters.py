@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from evbot.domain.options import OptionChain
-from evbot.domain.signals import FilterResult, SignalMetrics
+from evbot.domain.signals import FilterResult, ReasonCode, SignalMetrics
 from evbot.domain.spreads import CalendarSpread
 
 AVG_VOLUME = "avg_volume"
@@ -20,6 +20,7 @@ class SignalCandidate:
     chain: OptionChain
     spread: CalendarSpread | None
     spread_note: str = ""  # why there is no spread, from the selector
+    spread_code: ReasonCode | None = None
 
 
 class Filter(Protocol):
@@ -63,6 +64,7 @@ class SpreadAvailableFilter:
                 None,
                 None,
                 detail=candidate.spread_note or "no calendar spread",
+                code=candidate.spread_code,
             )
         return FilterResult(SPREAD_AVAILABLE, True, None, None)
 
@@ -79,8 +81,10 @@ class LiquidityFilter:
         if spread is None:
             return FilterResult(LIQUIDITY, True, None, None, detail="no calendar spread")
         front, back = chain.quote(spread.front.contract), chain.quote(spread.back.contract)
-        detail = (
-            f"front_spread_pct={front.spread_pct:.4f} front_open_interest={front.open_interest} "
-            f"back_spread_pct={back.spread_pct:.4f} back_open_interest={back.open_interest}"
+        numbers = (
+            ("front_spread_pct", front.spread_pct),
+            ("front_open_interest", float(front.open_interest)),
+            ("back_spread_pct", back.spread_pct),
+            ("back_open_interest", float(back.open_interest)),
         )
-        return FilterResult(LIQUIDITY, True, None, None, detail=detail)
+        return FilterResult(LIQUIDITY, True, None, None, numbers=numbers)

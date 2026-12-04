@@ -5,6 +5,7 @@ from typing import Any
 import pytest
 
 from evbot.adapters.alpaca_market_data import AlpacaMarketData
+from evbot.domain.signals import ReasonCode
 from evbot.domain.snapshots import ChainSnapshot
 from evbot.ports.errors import MarketDataError
 from tests.fixtures.listed_market import CONTRACTS_PATH, ListedMarket, listed
@@ -39,7 +40,7 @@ def outcome(adapter: AlpacaMarketData, symbol: str) -> ChainSnapshot | str:
     try:
         return adapter.get_chain(symbol)
     except MarketDataError as error:
-        return str(error)
+        return error.code.value
 
 
 def per_ticker(symbols: tuple[str, ...]) -> dict[str, ChainSnapshot | str]:
@@ -51,7 +52,7 @@ def screened(symbols: tuple[str, ...]) -> tuple[dict[str, ChainSnapshot | str], 
     fake = market()
     adapter = fake.adapter()
     skips = adapter.screen(symbols)
-    results = {s: f"{s}: {skips[s]}" if s in skips else outcome(adapter, s) for s in symbols}
+    results = {s: skips[s].value if s in skips else outcome(adapter, s) for s in symbols}
     return results, fake
 
 
@@ -67,12 +68,12 @@ def test_the_cases_cover_every_note() -> None:
     notes = per_ticker(SCENARIOS)
 
     assert isinstance(notes["GOOD"], ChainSnapshot)
-    assert notes["NONE"] == "NONE: no option contracts available"
-    assert notes["FAR"] == "FAR: no contracts within strike range"
-    assert notes["LEAPS"] == "LEAPS: no contracts within strike range"
-    assert notes["ODD"] == "ODD: no contracts within strike range"
-    assert notes["STALE"] == "STALE: no fresh option quotes (2 stale dropped)"
-    assert notes["NOSNAP"] == "NOSNAP: no contracts within strike range"
+    assert notes["NONE"] == "no_contracts_listed"
+    assert notes["FAR"] == "no_contracts_near_spot"
+    assert notes["LEAPS"] == "no_contracts_near_spot"
+    assert notes["ODD"] == "no_contracts_near_spot"
+    assert notes["STALE"] == "no_fresh_quotes"
+    assert notes["NOSNAP"] == "no_contracts_near_spot"
 
 
 def test_screening_skips_tickers_without_contracts_before_any_quote() -> None:
@@ -129,7 +130,7 @@ def test_without_contracts_or_spot_the_contract_reason_is_reported() -> None:
     fake = market()
     del fake.spots["NONE"]
 
-    assert fake.adapter().screen(("NONE",)) == {"NONE": "no option contracts available"}
+    assert fake.adapter().screen(("NONE",)) == {"NONE": ReasonCode.NO_CONTRACTS_LISTED}
 
 
 @pytest.mark.parametrize("symbols", [(), ("GOOD",)])

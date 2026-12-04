@@ -10,6 +10,7 @@ from evbot.domain.orders import OrderTicket
 from evbot.domain.prices import PriceHistory
 from evbot.domain.scans import ScanRecord
 from evbot.domain.sessions import SessionRecord
+from evbot.domain.signals import ReasonCode
 from evbot.domain.snapshots import ChainSnapshot, DataFeeds
 from evbot.domain.trades import Position
 from evbot.ports.errors import (
@@ -60,7 +61,7 @@ class FakeEarningsCalendar:
 class FakeMarketData:
     chains: dict[str, ChainSnapshot]
     histories: dict[str, PriceHistory]
-    skips: dict[str, str] = field(default_factory=dict)
+    skips: dict[str, ReasonCode] = field(default_factory=dict)
     screen_fails: bool = False
     asked: list[str] = field(default_factory=list)
     leg_quotes: dict[OptionContract, OptionQuote] = field(default_factory=dict)
@@ -82,7 +83,7 @@ class FakeMarketData:
             raise MarketDataError(f"no quote for {missing[0]}")
         return {c: found[c] for c in contracts}
 
-    def screen(self, symbols: Sequence[str]) -> dict[str, str]:
+    def screen(self, symbols: Sequence[str]) -> dict[str, ReasonCode]:
         if self.screen_fails:
             raise MarketDataError("contract screening is down")
         return {s: reason for s, reason in self.skips.items() if s in symbols}

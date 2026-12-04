@@ -4,7 +4,14 @@ from datetime import date
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.options import OptionChain, OptionContract, OptionQuote
 from evbot.domain.prices import PriceHistory
-from evbot.domain.signals import FilterResult, LegPrices, Signal, SignalPrices, Verdict
+from evbot.domain.signals import (
+    FilterResult,
+    LegPrices,
+    ReasonCode,
+    Signal,
+    SignalPrices,
+    Verdict,
+)
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.strategy.filters import (
     REPORT_TIMING,
@@ -55,19 +62,33 @@ class SignalEvaluator:
         recorded: tuple[FilterResult, ...] = (self.liquidity.describe(chain, spread),)
         if event.timing is ReportTiming.UNKNOWN:
             recorded += (
-                FilterResult(REPORT_TIMING, False, None, None, detail="report timing not supplied"),
+                FilterResult(
+                    REPORT_TIMING,
+                    False,
+                    None,
+                    None,
+                    detail="report timing not supplied",
+                    code=ReasonCode.REPORT_TIMING_UNKNOWN,
+                ),
             )
         try:
             metrics = self.metrics.compute(chain, context.history, event)
         except ValueError as error:
             # Every decision is persisted, so bad inputs become an explained AVOID, not a gap.
-            name = UNRELIABLE_QUOTES if isinstance(error, UnreliableQuotesError) else "metrics"
-            reason = FilterResult(name, False, None, None, detail=str(error))
+            unreliable = isinstance(error, UnreliableQuotesError)
+            reason = FilterResult(
+                UNRELIABLE_QUOTES if unreliable else "metrics",
+                False,
+                None,
+                None,
+                detail=str(error),
+                code=ReasonCode.UNRELIABLE_QUOTES if unreliable else ReasonCode.METRICS_ERROR,
+            )
             return Signal(
                 event, chain.as_of, None, (reason, *recorded), Verdict.AVOID, spread, prices
             )
 
-        candidate = SignalCandidate(metrics, chain, spread, choice.note)
+        candidate = SignalCandidate(metrics, chain, spread, choice.note, choice.code)
         results = tuple(check.check(candidate) for check in self.filters)
         # Without a known timing we cannot tell which session to enter, whatever the metrics say.
         verdict = (
@@ -104,7 +125,11 @@ def _locked(chain: OptionChain, spread: CalendarSpread) -> SpreadChoice:
     back = quoted.get(spread.back.contract)
     if front is None or back is None:
         missing = spread.front.contract if front is None else spread.back.contract
-        return SpreadChoice(None, f"locked contract {_named(missing)} has no fresh quote")
+        return SpreadChoice(
+            None,
+            f"locked contract {_named(missing)} has no fresh quote",
+            ReasonCode.LOCKED_CONTRACT_UNQUOTED,
+        )
     return SpreadChoice(
         CalendarSpread(Leg(front.contract, Side.SELL), Leg(back.contract, Side.BUY))
     )

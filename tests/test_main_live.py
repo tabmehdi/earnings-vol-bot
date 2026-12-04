@@ -21,7 +21,14 @@ from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.options import OptionContract, OptionRight, OptionTrade
 from evbot.domain.scans import ScanKind, ScanRecord
-from evbot.domain.signals import FilterResult, LegPrices, Signal, SignalMetrics, Verdict
+from evbot.domain.signals import (
+    FilterResult,
+    LegPrices,
+    ReasonCode,
+    Signal,
+    SignalMetrics,
+    Verdict,
+)
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.ports.errors import BrokerError
 from evbot.scan_lock import ScanLock
@@ -58,7 +65,9 @@ def record(*signals: Signal, kind: ScanKind = ScanKind.SCHEDULED) -> ScanRecord:
     )
 
 
-FRESHNESS = FilterResult("quote_freshness", True, None, None, "stale_quotes_dropped=4")
+FRESHNESS = FilterResult(
+    "quote_freshness", True, None, None, numbers=(("stale_quotes_dropped", 4.0),)
+)
 DATA_FAILURE = FilterResult("market_data", False, None, None, "AAPL: HTTP 403")
 
 
@@ -496,3 +505,13 @@ def test_a_stopped_session_writes_its_line_and_releases_the_lock(
     assert line["status"] == "failed"
     assert not list((tmp_path / "locks").glob("*.lock"))
     assert os_signal.getsignal(os_signal.SIGTERM) == before  # the handler is put back
+
+
+def test_the_preview_shows_a_reason_code_as_short_text() -> None:
+    screened = FilterResult(
+        "market_data", False, None, None, code=ReasonCode.NO_CONTRACTS_NEAR_SPOT
+    )
+
+    text = main_live.format_report(record(signal(Verdict.AVOID, screened, metrics=False)))
+
+    assert "no contracts within strike range" in text

@@ -4,6 +4,7 @@ from typing import Any
 import pytest
 
 from evbot.domain.options import OptionRight
+from evbot.domain.signals import ReasonCode
 from evbot.ports.errors import MarketDataError
 from tests.fixtures.alpaca_server import (
     BACK_CALL,
@@ -260,16 +261,18 @@ def test_no_contract_in_range_but_some_listed_says_so() -> None:
         unfiltered_contracts=[contract_row(CALL, strike="0.5")],
     )
 
-    with pytest.raises(MarketDataError, match="no contracts within strike range"):
+    with pytest.raises(MarketDataError, match="no contracts within strike range") as near:
         server.adapter().get_chain("AAPL")
+    assert near.value.code is ReasonCode.NO_CONTRACTS_NEAR_SPOT
 
 
 def test_no_contracts_at_all_says_none_are_available() -> None:
     # Like BAK: Alpaca lists no option contracts for the symbol.
     server = AlpacaServer(snapshot_pages=[{}], contract_pages=[[]], unfiltered_contracts=[])
 
-    with pytest.raises(MarketDataError, match="no option contracts available"):
+    with pytest.raises(MarketDataError, match="no option contracts available") as listed:
         server.adapter().get_chain("AAPL")
+    assert listed.value.code is ReasonCode.NO_CONTRACTS_LISTED
 
 
 def test_the_availability_check_asks_for_any_active_contract() -> None:
@@ -376,3 +379,13 @@ def test_spot_from_the_trade_fallback_keeps_the_trade_time() -> None:
     server.stock_quote = None
 
     assert server.adapter().get_chain("AAPL").chain.spot_at == SCAN_TIME - timedelta(seconds=1)
+
+
+def test_no_fresh_quotes_has_its_code_and_the_stale_count() -> None:
+    server = server_with(snapshots={CALL: option_snapshot(age_seconds=9000)})
+
+    with pytest.raises(MarketDataError) as error:
+        server.adapter().get_chain("AAPL")
+
+    assert error.value.code is ReasonCode.NO_FRESH_QUOTES
+    assert dict(error.value.numbers)["stale_quotes_dropped"] > 0

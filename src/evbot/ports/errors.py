@@ -1,3 +1,6 @@
+from evbot.domain.signals import ReasonCode
+
+
 class PortError(Exception):
     """Base for failures of an external system behind a port."""
 
@@ -7,7 +10,17 @@ class EarningsCalendarError(PortError):
 
 
 class MarketDataError(PortError):
-    pass
+    """code says why, for the record; numbers carry what was measured (e.g. stale quotes)."""
+
+    def __init__(
+        self,
+        message: str,
+        code: ReasonCode = ReasonCode.MARKET_DATA_ERROR,
+        numbers: tuple[tuple[str, float], ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.numbers = numbers
 
 
 class TradingCalendarError(PortError):

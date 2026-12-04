@@ -7,6 +7,7 @@ from evbot.adapters.http_client import HttpRequestError, JsonGetter
 from evbot.domain.market_time import NEW_YORK
 from evbot.domain.options import OptionChain, OptionContract, OptionQuote, OptionRight
 from evbot.domain.prices import Bar, PriceHistory
+from evbot.domain.signals import ReasonCode
 from evbot.domain.snapshots import ChainSnapshot, DataFeeds
 from evbot.ports.clock import Clock
 from evbot.ports.errors import MarketDataError
@@ -19,6 +20,10 @@ AVAILABILITY_HORIZON_DAYS = 3 * 365
 SCREEN_BATCH_SIZE = 100  # underlyings per contracts request, to keep URLs short
 NONE_NEAR_SPOT = "no contracts within strike range"
 NONE_LISTED = "no option contracts available"
+CODES = {
+    NONE_NEAR_SPOT: ReasonCode.NO_CONTRACTS_NEAR_SPOT,
+    NONE_LISTED: ReasonCode.NO_CONTRACTS_LISTED,
+}
 
 
 class AlpacaMarketData:
@@ -48,7 +53,7 @@ class AlpacaMarketData:
         self._listed: dict[str, list[Any]] = {}
         self._listed_day: date | None = None
 
-    def screen(self, symbols: Sequence[str]) -> Mapping[str, str]:
+    def screen(self, symbols: Sequence[str]) -> Mapping[str, ReasonCode]:
         try:
             return self._screen(symbols)
         except HttpRequestError as error:
@@ -146,7 +151,7 @@ class AlpacaMarketData:
             # The same filter the contracts endpoint would apply, on what screening found.
             near = [r for r in screened if low <= float(r["strike_price"]) <= high]
             if not near:
-                raise MarketDataError(f"{symbol}: {NONE_NEAR_SPOT}")
+                raise MarketDataError(f"{symbol}: {NONE_NEAR_SPOT}", CODES[NONE_NEAR_SPOT])
             contracts = {r["symbol"]: r for r in near if _is_standard(r, symbol)}
             no_overlap_reason = NONE_NEAR_SPOT  # contracts exist, so the probe would say so
         snapshots = self._option_snapshots(symbol, filters)
@@ -172,8 +177,12 @@ class AlpacaMarketData:
         if latest is None:
             if not set(snapshots) & set(contracts):
                 reason = no_overlap_reason or self._why_no_contracts(symbol, scan_day)
-                raise MarketDataError(f"{symbol}: {reason}")
-            raise MarketDataError(f"{symbol}: no fresh option quotes ({stale} stale dropped)")
+                raise MarketDataError(f"{symbol}: {reason}", CODES[reason])
+            raise MarketDataError(
+                f"{symbol}: no fresh option quotes ({stale} stale dropped)",
+                ReasonCode.NO_FRESH_QUOTES,
+                (("stale_quotes_dropped", float(stale)),),
+            )
         chain = OptionChain(symbol, spot, latest, tuple(quotes), spot_at=spot_at)
         return ChainSnapshot(chain, stale, self._feeds)
 
@@ -193,7 +202,7 @@ class AlpacaMarketData:
         listed = self._http.get(url, params, self._headers).get("option_contracts") or []
         return NONE_NEAR_SPOT if listed else NONE_LISTED
 
-    def _screen(self, symbols: Sequence[str]) -> dict[str, str]:
+    def _screen(self, symbols: Sequence[str]) -> dict[str, ReasonCode]:
         scan_day = self._clock.now().astimezone(NEW_YORK).date()
         in_window = self._contracts_by_underlying(symbols, scan_day, self._chain_max_days)
         missing = [s for s in symbols if not in_window.get(s)]
@@ -204,7 +213,7 @@ class AlpacaMarketData:
         )
         self._listed = {s: in_window.get(s, []) for s in symbols}
         self._listed_day = scan_day
-        return {s: NONE_NEAR_SPOT if later.get(s) else NONE_LISTED for s in missing}
+        return {s: CODES[NONE_NEAR_SPOT if later.get(s) else NONE_LISTED] for s in missing}
 
     def _contracts_by_underlying(
         self, symbols: Sequence[str], scan_day: date, horizon_days: int

@@ -5,8 +5,9 @@ import pytest
 
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.options import OptionChain, OptionContract, OptionQuote, OptionRight
+from evbot.domain.signals import ReasonCode
 from evbot.domain.spreads import Side
-from evbot.strategy.selection import SpreadSelector, front_expiry
+from evbot.strategy.selection import SpreadChoice, SpreadSelector, front_expiry
 from tests.fixtures.market import (
     AS_OF,
     BACK,
@@ -196,3 +197,35 @@ def test_a_strike_listed_only_as_a_put_does_not_count() -> None:
     chain = replace(calls, quotes=(*calls.quotes, back_put))
 
     assert SELECTOR.select(chain, EVENT, MONTHLIES).spread is None
+
+
+# Each reason there is no spread has its code
+
+
+def no_spread_case(case: str) -> SpreadChoice:
+    front = date(2026, 11, 13)
+    if case == "no_front":
+        return SELECTOR.select(chain_of((REPORT_DATE, 100.0)), EVENT, MONTHLIES)
+    if case == "no_monthly":
+        chain = chain_of((front, 100.0), (DEC_MONTHLY, 100.0))
+        return SELECTOR.select(chain, report_before(front), (date(2026, 11, 20),))
+    if case == "monthly_missing":
+        chain = chain_of((front, 100.0), (date(2026, 12, 11), 100.0))
+        return SELECTOR.select(chain, report_before(front), MONTHLIES)
+    chain = chain_of((front, 100.0), (DEC_MONTHLY, 105.0))  # no_strike
+    return SELECTOR.select(chain, report_before(front), MONTHLIES)
+
+
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [
+        ("no_front", ReasonCode.NO_FRONT_EXPIRY),
+        ("no_monthly", ReasonCode.NO_MONTHLY_BACK),
+        ("monthly_missing", ReasonCode.MONTHLY_NOT_LISTED),
+        ("no_strike", ReasonCode.NO_COMMON_STRIKE),
+    ],
+)
+def test_no_spread_comes_with_its_reason_code(case: str, code: ReasonCode) -> None:
+    choice = no_spread_case(case)
+
+    assert choice.spread is None and choice.code is code and choice.note

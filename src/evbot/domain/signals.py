@@ -19,15 +19,36 @@ class SignalMetrics:
     term_slope: float
 
 
+class ReasonCode(Enum):
+    """Why a signal has no spread, no metrics or no data (docs/data-inventory.md, section 4)."""
+
+    NO_FRONT_EXPIRY = "no_front_expiry"
+    NO_MONTHLY_BACK = "no_monthly_back"
+    MONTHLY_NOT_LISTED = "monthly_not_listed"
+    NO_COMMON_STRIKE = "no_common_strike"
+    LOCKED_CONTRACT_UNQUOTED = "locked_contract_unquoted"
+    REPORT_TIMING_UNKNOWN = "report_timing_unknown"
+    NO_CONTRACTS_NEAR_SPOT = "no_contracts_near_spot"
+    NO_CONTRACTS_LISTED = "no_contracts_listed"
+    NO_FRESH_QUOTES = "no_fresh_quotes"
+    MARKET_DATA_ERROR = "market_data_error"
+    UNRELIABLE_QUOTES = "unreliable_quotes"
+    METRICS_ERROR = "metrics_error"
+
+
 @dataclass(frozen=True, slots=True)
 class FilterResult:
-    """value/threshold are None for checks that are not numeric, e.g. unknown report timing."""
+    """value/threshold are None for checks that are not numeric, e.g. unknown report timing.
+    code says why a check failed; numbers carry the data a check measured (by name); detail is
+    optional text for a person."""
 
     name: str
     passed: bool
     value: float | None
     threshold: float | None
     detail: str = ""
+    code: ReasonCode | None = None
+    numbers: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

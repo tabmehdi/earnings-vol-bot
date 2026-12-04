@@ -17,7 +17,7 @@ from evbot.app.trade_scheduler import TradeScheduler
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.options import OptionContract, OptionRight
 from evbot.domain.scans import ScanKind, ScanRecord
-from evbot.domain.signals import Signal, SignalMetrics, Verdict
+from evbot.domain.signals import ReasonCode, Signal, SignalMetrics, Verdict
 from evbot.domain.snapshots import ChainSnapshot, DataFeeds
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from tests.fakes.ports import (
@@ -176,7 +176,7 @@ def test_stale_quote_count_is_recorded_on_the_signal() -> None:
 
     freshness = next(r for r in record.signals[0].filters if r.name == QUOTE_FRESHNESS)
     assert freshness.passed
-    assert freshness.detail == "stale_quotes_dropped=4"
+    assert dict(freshness.numbers) == {"stale_quotes_dropped": 4.0}
 
 
 def test_history_stops_at_the_last_completed_session() -> None:
@@ -320,7 +320,7 @@ def scanner_with(market: FakeMarketData) -> Scanner:
 
 def test_a_screened_out_ticker_is_avoid_without_fetching_its_chain() -> None:
     market = FakeMarketData(
-        {"AAPL": SNAPSHOT}, {"AAPL": HISTORY}, skips={"NOPE": "no option contracts available"}
+        {"AAPL": SNAPSHOT}, {"AAPL": HISTORY}, skips={"NOPE": ReasonCode.NO_CONTRACTS_LISTED}
     )
     scanner = scanner_with(market)
 
@@ -328,8 +328,8 @@ def test_a_screened_out_ticker_is_avoid_without_fetching_its_chain() -> None:
 
     nope = record.signals[1]
     assert nope.verdict is Verdict.AVOID
-    assert [(r.name, r.detail) for r in nope.failed()] == [
-        (MARKET_DATA, "NOPE: no option contracts available")
+    assert [(r.name, r.code) for r in nope.failed()] == [
+        (MARKET_DATA, ReasonCode.NO_CONTRACTS_LISTED)
     ]
     assert market.asked == ["AAPL"]
     assert record.signals[0].verdict is Verdict.RECOMMENDED
@@ -460,3 +460,37 @@ def test_the_full_earnings_list_is_saved_when_reports_are_found() -> None:
     ((seen_on, saved),) = repository.earnings
     assert seen_on == FRIDAY
     assert set(saved) == set(events)
+
+
+# Codes and numbers on what a scan records
+
+
+def test_the_stale_count_is_a_number() -> None:
+    record, _, _ = run((AAPL,))
+
+    (signal,) = record.signals
+    freshness = next(r for r in signal.filters if r.name == QUOTE_FRESHNESS)
+    assert dict(freshness.numbers) == {"stale_quotes_dropped": 4.0}
+
+
+def test_a_ticker_screened_out_keeps_the_code_of_why() -> None:
+    scanner, _, _ = scanner_for((AAPL, NOPE))
+    scanner = replace(
+        scanner,
+        market_data=FakeMarketData(
+            {"AAPL": SNAPSHOT}, {"AAPL": HISTORY}, skips={"NOPE": ReasonCode.NO_CONTRACTS_LISTED}
+        ),
+    )
+
+    record = scanner.run(scanner.find_reports(), ScanKind.SCHEDULED)
+
+    nope = next(s for s in record.signals if s.event.symbol == "NOPE")
+    (reason,) = nope.failed()
+    assert (reason.name, reason.code) == (MARKET_DATA, ReasonCode.NO_CONTRACTS_LISTED)
+
+
+def test_a_market_data_error_keeps_its_code() -> None:
+    record, _, _ = run((NOPE,))  # no chain for NOPE in the fake: a generic market data error
+
+    (reason,) = record.signals[0].failed()
+    assert reason.code is ReasonCode.MARKET_DATA_ERROR and "NOPE" in reason.detail

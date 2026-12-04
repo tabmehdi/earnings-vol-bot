@@ -4,7 +4,7 @@ import pytest
 
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.options import OptionContract, OptionRight
-from evbot.domain.signals import FilterResult, Signal, SignalMetrics, Verdict
+from evbot.domain.signals import FilterResult, ReasonCode, Signal, SignalMetrics, Verdict
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 
 EVENT = EarningsEvent("AAPL", date(2026, 11, 19), ReportTiming.AMC)
@@ -56,3 +56,34 @@ def test_spread_must_be_on_the_event_symbol() -> None:
 def test_filter_names_must_be_unique() -> None:
     with pytest.raises(ValueError):
         Signal(EVENT, AS_OF, METRICS, (*PASSING, PASSING[0]), Verdict.AVOID, spread=None)
+
+
+def test_the_reason_codes_are_the_twelve_of_the_data_inventory() -> None:
+    assert [code.value for code in ReasonCode] == [
+        "no_front_expiry",
+        "no_monthly_back",
+        "monthly_not_listed",
+        "no_common_strike",
+        "locked_contract_unquoted",
+        "report_timing_unknown",
+        "no_contracts_near_spot",
+        "no_contracts_listed",
+        "no_fresh_quotes",
+        "market_data_error",
+        "unreliable_quotes",
+        "metrics_error",
+    ]
+
+
+def test_a_filter_result_carries_a_code_and_numbers() -> None:
+    result = FilterResult(
+        "market_data",
+        False,
+        None,
+        None,
+        code=ReasonCode.NO_FRESH_QUOTES,
+        numbers=(("stale_quotes_dropped", 3.0),),
+    )
+
+    assert result.code is ReasonCode.NO_FRESH_QUOTES
+    assert dict(result.numbers) == {"stale_quotes_dropped": 3.0}

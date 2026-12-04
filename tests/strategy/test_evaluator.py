@@ -7,7 +7,7 @@ from evbot.config import DEFAULT_CONFIG_PATH, load_config
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.options import OptionChain, OptionContract, OptionRight
 from evbot.domain.prices import PriceHistory
-from evbot.domain.signals import FilterResult, Signal, Verdict
+from evbot.domain.signals import FilterResult, ReasonCode, Signal, Verdict
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.strategy.evaluator import MarketContext, SignalEvaluator
 from evbot.strategy.filters import (
@@ -138,7 +138,7 @@ def test_wide_spreads_do_not_change_the_verdict_and_are_recorded() -> None:
 
     assert signal.verdict is Verdict.RECOMMENDED
     # half spread 15% of mid: (1.15 - 0.85) / 1.00 = 0.30
-    assert "front_spread_pct=0.3000" in liquidity_result(signal).detail
+    assert dict(liquidity_result(signal).numbers)["front_spread_pct"] == pytest.approx(0.30)
 
 
 def test_low_open_interest_does_not_change_the_verdict_and_is_recorded() -> None:
@@ -147,7 +147,7 @@ def test_low_open_interest_does_not_change_the_verdict_and_is_recorded() -> None
     )
 
     assert signal.verdict is Verdict.RECOMMENDED
-    assert "back_open_interest=100" in liquidity_result(signal).detail
+    assert dict(liquidity_result(signal).numbers)["back_open_interest"] == 100
 
 
 def test_no_strike_listed_in_both_expiries_is_avoid() -> None:
@@ -182,7 +182,7 @@ def test_liquidity_is_recorded_even_when_metrics_cannot_be_computed() -> None:
 
     signal = evaluate(build_chain(BACKWARDATED), short_history)
 
-    assert "front_open_interest=1000" in liquidity_result(signal).detail
+    assert dict(liquidity_result(signal).numbers)["front_open_interest"] == 1000
 
 
 def test_empty_chain_gives_avoid_instead_of_raising() -> None:
@@ -205,7 +205,7 @@ def test_unknown_timing_is_avoid_but_still_records_metrics_and_liquidity() -> No
     assert signal.verdict is Verdict.AVOID
     assert [result.name for result in signal.failed()] == [REPORT_TIMING]
     assert signal.metrics is not None
-    assert "front_open_interest" in liquidity_result(signal).detail
+    assert "front_open_interest" in dict(liquidity_result(signal).numbers)
 
 
 def test_unusable_front_quotes_give_avoid_naming_the_spread() -> None:
@@ -218,7 +218,7 @@ def test_unusable_front_quotes_give_avoid_naming_the_spread() -> None:
     assert signal.metrics is None
     assert [result.name for result in signal.failed()] == ["unreliable_quotes"]
     assert "60.0%" in signal.failed()[0].detail
-    assert "front_open_interest" in liquidity_result(signal).detail
+    assert "front_open_interest" in dict(liquidity_result(signal).numbers)
 
 
 def test_as_of_comes_from_the_chain() -> None:
@@ -365,3 +365,51 @@ def test_a_missing_locked_front_is_named_in_the_reason() -> None:
     assert signal.verdict is Verdict.AVOID and signal.spread is None
     (spread_check,) = [r for r in signal.filters if r.name == SPREAD_AVAILABLE]
     assert "locked contract AAPL 2026-11-20 100 call has no fresh quote" in spread_check.detail
+
+
+# Reason codes and numbers on the results
+
+
+def result_named(signal: Signal, name: str) -> FilterResult:
+    return next(r for r in signal.filters if r.name == name)
+
+
+def test_liquidity_is_numbers_not_text() -> None:
+    numbers = dict(liquidity_result(chain_recommended()).numbers)
+
+    assert set(numbers) == {
+        "front_spread_pct",
+        "front_open_interest",
+        "back_spread_pct",
+        "back_open_interest",
+    }
+    assert numbers["front_open_interest"] == 1_000
+
+
+def test_a_missing_locked_contract_has_its_code() -> None:
+    chain = build_chain(BACKWARDATED)
+    missing = LOCKED_100.back.contract
+    without = replace(chain, quotes=tuple(q for q in chain.quotes if q.contract != missing))
+
+    signal = evaluate_locked(without, LOCKED_100)
+
+    assert result_named(signal, SPREAD_AVAILABLE).code is ReasonCode.LOCKED_CONTRACT_UNQUOTED
+
+
+def test_unknown_timing_has_its_code() -> None:
+    event = EarningsEvent("AAPL", EVENT.report_date, ReportTiming.UNKNOWN)
+    context = MarketContext(
+        event, build_chain(BACKWARDATED), build_history(CALM, LIQUID_VOLUME), MONTHLIES
+    )
+
+    signal = evaluator().evaluate(context)
+
+    assert result_named(signal, REPORT_TIMING).code is ReasonCode.REPORT_TIMING_UNKNOWN
+
+
+def test_metrics_that_cannot_be_computed_have_a_code() -> None:
+    short = PriceHistory("AAPL", build_history(CALM, LIQUID_VOLUME).bars[:5])
+
+    signal = evaluate(build_chain(BACKWARDATED), short)
+
+    assert result_named(signal, "metrics").code is ReasonCode.METRICS_ERROR

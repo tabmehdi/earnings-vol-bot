@@ -7,11 +7,11 @@ from uuid import uuid4
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.scans import ScanKind, ScanRecord
-from evbot.domain.signals import FilterResult, Signal, Verdict
+from evbot.domain.signals import FilterResult, ReasonCode, Signal, Verdict
 from evbot.domain.spreads import CalendarSpread
 from evbot.ports.clock import Clock
 from evbot.ports.earnings_calendar import EarningsCalendar
-from evbot.ports.errors import PortError, TradingCalendarError
+from evbot.ports.errors import MarketDataError, PortError, TradingCalendarError
 from evbot.ports.market_data import MarketDataProvider
 from evbot.ports.risk_free_rate import RiskFreeRateProvider
 from evbot.ports.snapshot_store import SnapshotStore
@@ -147,7 +147,7 @@ class Scanner:
         events = universe.selected[:limit]
         skips = self._screen(events)
         signals = tuple(
-            self._data_failure(event, f"{event.symbol}: {skips[event.symbol]}")
+            self._data_failure(event, skips[event.symbol])
             if event.symbol in skips
             else self._signal(
                 event, last_completed, evaluator, monthlies, (locks or {}).get(event.symbol)
@@ -186,7 +186,7 @@ class Scanner:
         sessions = set(self.trading_calendar.sessions_between(today, next_month))
         return monthly_expiries(today, horizon, sessions.__contains__)
 
-    def _screen(self, events: Sequence[EarningsEvent]) -> Mapping[str, str]:
+    def _screen(self, events: Sequence[EarningsEvent]) -> Mapping[str, ReasonCode]:
         """Tickers with no contracts are skipped up front; on failure, scan them all."""
         try:
             return self.market_data.screen([event.symbol for event in events])
@@ -194,9 +194,17 @@ class Scanner:
             logger.warning("%s; scanning every ticker instead", error)
             return {}
 
-    def _data_failure(self, event: EarningsEvent, detail: str) -> Signal:
-        logger.warning("%s", detail)
-        reason = FilterResult(MARKET_DATA, False, None, None, detail=detail)
+    def _data_failure(
+        self,
+        event: EarningsEvent,
+        code: ReasonCode,
+        detail: str = "",
+        numbers: tuple[tuple[str, float], ...] = (),
+    ) -> Signal:
+        logger.warning("%s: %s", event.symbol, detail or code.value)
+        reason = FilterResult(
+            MARKET_DATA, False, None, None, detail=detail, code=code, numbers=numbers
+        )
         return Signal(
             event,
             self.clock.now(),
@@ -221,8 +229,10 @@ class Scanner:
             history = self.market_data.get_history(symbol, last_completed, self.history_bars)
             self.store.save_chain(snapshot)
             self.store.save_history(history, snapshot.chain.as_of, snapshot.feeds)
+        except MarketDataError as error:
+            return self._data_failure(event, error.code, str(error), error.numbers)
         except PortError as error:
-            return self._data_failure(event, str(error))
+            return self._data_failure(event, ReasonCode.MARKET_DATA_ERROR, str(error))
         locked = None if lock is None else lock.spread
         context = MarketContext(event, snapshot.chain, history, monthlies, locked)
         signal = evaluator.evaluate(context)
@@ -232,7 +242,7 @@ class Scanner:
                 True,
                 None,
                 None,
-                detail=f"stale_quotes_dropped={snapshot.stale_quotes_dropped}",
+                numbers=(("stale_quotes_dropped", float(snapshot.stale_quotes_dropped)),),
             ),
         )
         if lock is not None:

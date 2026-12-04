@@ -395,13 +395,13 @@ class TradingBot:
                 )
 
     def _settle_unfinished_orders(self, today: date) -> None:
-        """Orders whose last saved state is not final, from today's order log and the last
-        earlier one (a day order lives one session; weekends and holidays have no log):
-        pending ones are looked up (never sent: not_sent), working ones are cancelled, and a
-        fill no position shows is adopted."""
+        """Orders whose last saved state is not final, from every order log: one left
+        unsettled (the broker was down, or its fill applied to nothing) is tried again each
+        session. Pending ones are looked up (never sent: not_sent), working ones are
+        cancelled, and a fill no position shows is adopted."""
         earlier = [day for day in self.repository.order_days() if day < today]
         latest: dict[str, OrderTicket] = {}
-        for day in [*earlier[-1:], today]:
+        for day in [*earlier, today]:
             for ticket in self.repository.orders_on(day):
                 latest[ticket.client_order_id] = ticket
         queue = [ticket for ticket in latest.values() if not ticket.is_done]
@@ -443,32 +443,27 @@ class TradingBot:
             logger.warning(
                 "cancelled %s (%s), left working by an earlier session", cid, current.order_id
             )
-        if current.filled_quantity:
-            self._adopt(current)  # first: the fill record is saved after the positions
+        # The positions first: the fill record is saved after them. A fill that applies to
+        # nothing stays unsettled, so it surfaces again next session.
+        if current.filled_quantity and not self._adopt(current):
+            return None
         self.repository.save_order(replace(current, priced_from=ticket.priced_from))
         return None
 
-    def _adopt(self, ticket: OrderTicket) -> None:
+    def _adopt(self, ticket: OrderTicket) -> bool:
+        """False when the fill could not be applied: a position is blocked for a hand."""
         cid = ticket.client_order_id
         if self.execution.shows(ticket):
             logger.info("%s: its fill is already in the positions; nothing to adopt", cid)
-            return
+            return True
         if ticket.leg is not None:
             # A legged exit's fill: which part is long back only is not known any more.
-            marked = [
-                p for p in self.repository.open_positions() if p.position_id == ticket.position_id
-            ]
-            for position in marked:
-                self.repository.save_position(position.mark_exit_failed())
-            logger.error(
-                "%s: leg order %s filled %d at the broker but no position shows it; position "
-                "marked exit_failed and no new %s entry until it is resolved by hand",
-                ticket.position_id,
-                cid,
-                ticket.filled_quantity,
-                ticket.spread.underlying,
+            self._needs_a_hand(
+                ticket,
+                f"leg order {cid} filled {ticket.filled_quantity} at the broker but no "
+                "position shows it",
             )
-            return
+            return True
         day = ticket.submitted_at.astimezone(NEW_YORK).date()
         exit_session = self.calendar.next_session(day)
         exit_at = self.calendar.open_time(exit_session) + timedelta(
@@ -476,15 +471,37 @@ class TradingBot:
         )
         adopted = self.execution.adopt(ticket, exit_at)
         if adopted is None:
-            logger.info("%s: fill already shown by the positions; nothing to adopt", cid)
-        else:
-            logger.warning(
-                "%s: adopted a %s fill of %d at %.2f found at the broker",
-                adopted.position_id,
-                ticket.intent.value,
-                ticket.filled_quantity,
-                ticket.fill_price or 0.0,
+            # shows() was false, so this fill is in no position: a close for a position that
+            # is not open, a fill larger than its position, or a record without a position id.
+            self._needs_a_hand(
+                ticket,
+                f"fill could not be applied to any position; check by hand (client id {cid}, "
+                f"order {ticket.order_id}, {ticket.intent.value} {ticket.filled_quantity} at "
+                f"{ticket.fill_price})",
             )
+            return False
+        logger.warning(
+            "%s: adopted a %s fill of %d at %.2f found at the broker",
+            adopted.position_id,
+            ticket.intent.value,
+            ticket.filled_quantity,
+            ticket.fill_price or 0.0,
+        )
+        return True
+
+    def _needs_a_hand(self, ticket: OrderTicket, problem: str) -> None:
+        """Marks the order's position exit_failed, if one is open: no more automatic exits,
+        and its symbol stays held, so no new entry until it is resolved by hand."""
+        position_id = ticket.position_id
+        for position in self.repository.open_positions():
+            if position_id and position.position_id == position_id:
+                self.repository.save_position(position.mark_exit_failed())
+        logger.error(
+            "%s: %s; position marked exit_failed and no new %s entry until it is resolved",
+            position_id or "(no position id)",
+            problem,
+            ticket.spread.underlying,
+        )
 
     def _wait_until(self, moment: datetime) -> None:
         remaining = (moment - self.clock.now()).total_seconds()

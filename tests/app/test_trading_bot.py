@@ -881,11 +881,12 @@ def lost_order(
     recorded_at: datetime,
     leg: SpreadLeg | None = None,
     reaches_broker: bool = True,
+    quantity: int = 1,
 ) -> None:
     """A pending record whose reply was lost; the broker has the order, filled, or never got it."""
     spread = held_position().spread
     if reaches_broker:
-        sent = h.broker.submit(spread, intent, 1, 2.0, client_order_id, leg=leg)
+        sent = h.broker.submit(spread, intent, quantity, 2.0, client_order_id, leg=leg)
         h.broker.order(sent)  # fills on its first check
     h.repository.save_order(
         OrderTicket(
@@ -893,7 +894,7 @@ def lost_order(
             client_order_id,
             spread,
             intent,
-            1,
+            quantity,
             2.0,
             OrderStatus.PENDING,
             recorded_at,
@@ -1058,3 +1059,81 @@ def test_reconcile_follows_a_pending_order_to_its_filled_replacement_and_adopts_
     assert (adopted.position_id, adopted.entry.net_price) == (entry_id, 2.05)
     assert latest_status(h, entry_id) is OrderStatus.CANCELLED  # replaced
     assert latest_status(h, f"{entry_id}-r1") is OrderStatus.FILLED
+
+
+# Reconcile follow-ups: every order day, fills that apply to nothing, the exit cutoff
+
+
+def test_a_pending_order_two_order_days_back_is_still_settled() -> None:
+    # Tuesday's order was left pending; Wednesday's session could not settle it (broker down)
+    # but placed orders of its own, so Wednesday has a log too. Thursday still settles it.
+    h = harness(events=())
+    entry_id = "AAPL-2026-11-18-open"
+    lost_order(h, OrderIntent.OPEN, entry_id, entry_id, datetime(2026, 11, 17, 15, 45, tzinfo=NY))
+    h.repository.save_order(
+        OrderTicket(
+            "o-wed",
+            "MSFT-2026-11-19-open",
+            held_position().spread,
+            OrderIntent.OPEN,
+            1,
+            2.0,
+            OrderStatus.CANCELLED,
+            at(WED, 15, 45),
+        )
+    )
+
+    h.bot.run_session()
+
+    assert h.repository.positions[entry_id].entry.quantity == 1
+    assert latest_status(h, entry_id) is OrderStatus.FILLED
+
+
+def test_a_close_fill_without_a_position_id_needs_a_hand_and_stays_unsettled(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    position = held_position(exit_at=at(FRI, 9, 45))
+    h = harness(events=())
+    h.repository.save_position(position)
+    close_id = f"{position.position_id}-close-20261118T0945"
+    lost_order(h, OrderIntent.CLOSE, "", close_id, at(WED, 9, 45))  # a record from before ids
+
+    with caplog.at_level(logging.ERROR):
+        h.bot.run_session()
+
+    assert "fill could not be applied to any position; check by hand" in caplog.text
+    assert close_id in caplog.text
+    assert latest_status(h, close_id) is OrderStatus.PENDING  # surfaces again next session
+    assert h.repository.open_positions() == (position,)  # no position matches an empty id
+
+
+def test_a_fill_larger_than_its_position_needs_a_hand(caplog: pytest.LogCaptureFixture) -> None:
+    position = held_position(exit_at=at(FRI, 9, 45))  # 1 contract
+    h = harness(events=())
+    h.repository.save_position(position)
+    close_id = f"{position.position_id}-close-20261118T0945"
+    lost_order(h, OrderIntent.CLOSE, position.position_id, close_id, at(WED, 9, 45), quantity=2)
+
+    with caplog.at_level(logging.ERROR):
+        h.bot.run_session()
+
+    (blocked,) = h.repository.open_positions()
+    assert blocked.exit_failed
+    assert "check by hand" in caplog.text and position.position_id in caplog.text
+    assert latest_status(h, close_id) is OrderStatus.PENDING
+
+
+def test_an_exit_walk_started_before_the_cutoff_stops_at_close_minus_5() -> None:
+    # 60-second steps from 15:53: 15:53, 15:54, then 15:55 is the cutoff. Without the cap the
+    # 5-minute walk would go on re-pricing at 15:55, 15:56 and 15:57.
+    repository = InMemoryTradeRepository()
+    repository.save_position(held_position())
+    h = harness(start=at(THU, 15, 53), events=(), repository=repository, fill_on_check=None)
+    slow = replace(h.bot.execution, pricing=MidWalkPolicy(5, 60, 0.5))
+    h.bot = replace(h.bot, execution=slow)
+
+    h.bot.run_session()
+
+    sends = [o.submitted_at for o in h.repository.orders if o.status is OrderStatus.PENDING]
+    assert sends == [at(THU, 15, 53), at(THU, 15, 54)]
+    assert all(moment < at(THU, 15, 55) for moment in sends)

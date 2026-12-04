@@ -11,6 +11,7 @@ from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.sessions import SessionRecord
 from evbot.domain.signals import FilterResult, Signal, SignalMetrics, Verdict
+from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.strategy.evaluator import MarketContext
 from tests.fixtures.market import AS_OF, BACKWARDATED, EVENT, MONTHLIES, build_chain
 from tests.strategy.test_evaluator import CALM, LIQUID_VOLUME, build_history, evaluator
@@ -190,7 +191,7 @@ def test_calendar_prints_are_saved_per_audited_day(tmp_path: Path) -> None:
     assert spread is not None
     printed = CalendarPrint(spread, STARTED, 3, 4.45, 5.95)
 
-    repo.save_calendar_prints(NY_DAY, (printed,))
+    repo.save_calendar_prints(NY_DAY, (spread.underlying,), (printed,))
 
     path = tmp_path / "calendar_prints" / "date=2026-11-09.jsonl"
     (row,) = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
@@ -226,3 +227,25 @@ def test_session_lines_are_appended(tmp_path: Path) -> None:
         "fills": 0,
         "errors": 0,
     }
+
+
+def test_auditing_some_symbols_again_keeps_the_other_symbols_prints(tmp_path: Path) -> None:
+    repo = JsonlTradeRepository(tmp_path)
+    aapl = recommended_signal().spread
+    assert aapl is not None
+    msft = CalendarSpread(
+        Leg(replace(aapl.front.contract, underlying="MSFT"), Side.SELL),
+        Leg(replace(aapl.back.contract, underlying="MSFT"), Side.BUY),
+    )
+    repo.save_calendar_prints(
+        NY_DAY,
+        ("AAPL", "MSFT"),
+        (CalendarPrint(aapl, STARTED, 3, 4.45, 5.95), CalendarPrint(msft, STARTED, 1, 2.0, 3.0)),
+    )
+
+    # quote-audit --symbols AAPL: AAPL's prints are replaced, MSFT's stay.
+    repo.save_calendar_prints(NY_DAY, ("AAPL",), (CalendarPrint(aapl, STARTED, 2, 4.40, 5.90),))
+
+    path = tmp_path / "calendar_prints" / "date=2026-11-09.jsonl"
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert sorted((row["symbol"], row["size"]) for row in rows) == [("AAPL", 2), ("MSFT", 1)]

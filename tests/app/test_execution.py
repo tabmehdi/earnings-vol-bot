@@ -967,3 +967,28 @@ def test_a_position_keeps_the_signal_it_was_opened_for() -> None:
     )
 
     assert position is not None and position.entry_signal_id == "sig-1"
+
+
+@dataclass
+class CountingSnapshots:
+    inner: FakeMarketData
+    spots: int = 0
+
+    def get_leg_quotes(self, contracts: Any) -> Any:
+        return self.inner.get_leg_quotes(contracts)
+
+    def get_spot(self, symbol: str) -> Any:
+        self.spots += 1
+        return self.inner.get_spot(symbol)
+
+
+def test_no_send_snapshot_when_the_recovered_order_had_already_filled() -> None:
+    # The replace at step 1 fails because the order filled: the lookup finds it filled, so
+    # the only snapshots are the first send's and the fill's.
+    counting = CountingSnapshots(FakeMarketData({}, {}, leg_quotes=dict(QUOTES)))
+    execution, _, _, _ = with_snapshots(counting, fill_on_check=None, replace_fills_old=True)
+
+    position = open_trade(execution)
+
+    assert position is not None and position.entry.net_price == 2.10
+    assert counting.spots == 2

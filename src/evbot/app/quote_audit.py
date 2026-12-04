@@ -158,7 +158,9 @@ class QuoteAudit:
                 )
             )
         self.repository.save_calendar_prints(
-            day, tuple(printed for audited in audits for printed in audited.prints)
+            day,
+            tuple(sorted({audited.symbol for audited in audits})),
+            tuple(printed for audited in audits for printed in audited.prints),
         )
         return AuditReport(day, start, end, tuple(audits))
 

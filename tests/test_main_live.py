@@ -1,10 +1,12 @@
 import json
+import signal as os_signal
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+import requests
 
 from evbot import main_live
 from evbot.app.quote_audit import (
@@ -23,6 +25,7 @@ from evbot.domain.signals import FilterResult, LegPrices, Signal, SignalMetrics,
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.ports.errors import BrokerError
 from evbot.scan_lock import ScanLock
+from tests.fakes.ports import FixedClock
 from tests.fixtures.market import AS_OF, FRONT
 
 NEW_YORK = ZoneInfo("America/New_York")
@@ -453,3 +456,43 @@ def test_a_session_that_finds_another_running_writes_its_line(
 
     (line,) = session_lines(tmp_path)
     assert line["status"] == "already_running"
+
+
+# The snapshot budget, and a session stopped by systemd
+
+
+def test_a_snapshot_is_skipped_15_seconds_before_the_deadline() -> None:
+    # Worst case: 4 calls, each up to a connect and a read timeout of 2 s: 16 s.
+    clock = FixedClock(STARTED)
+    snapshots = main_live.build_snapshots(
+        load_config(),
+        clock,
+        requests.Session(),
+        "key",
+        "secret",  # type: ignore[arg-type]
+    )
+
+    taken = snapshots.take(SPREAD, STARTED + timedelta(seconds=15))
+
+    assert snapshots.budget_seconds == 16.0
+    assert (taken.front, taken.back, taken.spot) == (None, None, None)
+
+
+class TerminatedBot(StubBot):
+    def run_session(self) -> None:
+        os_signal.raise_signal(os_signal.SIGTERM)  # systemctl stop, a reboot
+
+
+def test_a_stopped_session_writes_its_line_and_releases_the_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    before = os_signal.getsignal(os_signal.SIGTERM)
+
+    with pytest.raises(SystemExit) as exit_info:
+        run_session_command(monkeypatch, tmp_path, TerminatedBot())
+
+    assert exit_info.value.code == 143
+    (line,) = session_lines(tmp_path)
+    assert line["status"] == "failed"
+    assert not list((tmp_path / "locks").glob("*.lock"))
+    assert os_signal.getsignal(os_signal.SIGTERM) == before  # the handler is put back

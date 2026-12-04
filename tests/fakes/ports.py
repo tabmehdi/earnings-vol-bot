@@ -172,7 +172,9 @@ class InMemoryTradeRepository:
     def save_earnings(self, seen_on: date, events: Sequence[EarningsEvent]) -> None:
         self.earnings.append((seen_on, tuple(events)))
 
-    def save_calendar_prints(self, day: date, prints: Sequence[CalendarPrint]) -> None:
+    def save_calendar_prints(
+        self, day: date, symbols: Sequence[str], prints: Sequence[CalendarPrint]
+    ) -> None:
         self.calendar_prints.append((day, tuple(prints)))
 
     def save_session(self, record: SessionRecord) -> None:

@@ -4,11 +4,13 @@ import argparse
 import logging
 import os
 import re
+import signal
 import sys
 from collections import Counter
 from collections.abc import Sequence
 from datetime import date, datetime, time
 from pathlib import Path
+from types import FrameType
 
 import requests
 from dotenv import load_dotenv
@@ -133,7 +135,8 @@ def build_market_data(
     )
 
 
-SNAPSHOT_CALLS = 3  # both legs, the back alone (expired front), the spot
+# Both legs, the back alone (expired front), the spot quote, the spot's trade fallback.
+SNAPSHOT_CALLS = 4
 
 
 def build_snapshots(
@@ -157,7 +160,8 @@ def build_snapshots(
     return MarketSnapshots(
         build_market_data(config, clock, http, key_id, secret_key),
         clock,
-        budget_seconds=SNAPSHOT_CALLS * market.snapshot_timeout_seconds,
+        # requests applies the timeout to the connect and to the read, separately.
+        budget_seconds=SNAPSHOT_CALLS * 2 * market.snapshot_timeout_seconds,
     )
 
 
@@ -556,7 +560,9 @@ def _run_session(
     config: StrategyConfig, key_id: str, secret_key: str, fred_key: str | None
 ) -> None:
     """Exit code 1 lets systemd restart a crash; 2 (configuration) stops it. Every run,
-    whatever happens, appends one line to the sessions log."""
+    whatever happens, appends one line to the sessions log: a stop by systemd (SIGTERM)
+    becomes exit 143 through the same finally."""
+    previous = signal.signal(signal.SIGTERM, _stop)
     clock = MarketClock()
     started = clock.now()
     today = started.date()
@@ -608,10 +614,15 @@ def _run_session(
     finally:
         _record_session(repository, today, started, clock.now(), status, equity, errors.count)
         lock.release()
+        signal.signal(signal.SIGTERM, previous)
         logger.removeHandler(errors)
         for handler in handlers:
             logger.removeHandler(handler)
             handler.close()
+
+
+def _stop(signum: int, frame: FrameType | None) -> None:
+    sys.exit(128 + signum)  # 143 for SIGTERM, as a shell reports it
 
 
 class _ErrorCount(logging.Handler):

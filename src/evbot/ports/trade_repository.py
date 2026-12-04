@@ -21,8 +21,11 @@ class TradeRepository(Protocol):
         """Every report the earnings calendar gave on seen_on; replaces that day's list."""
         ...
 
-    def save_calendar_prints(self, day: date, prints: Sequence[CalendarPrint]) -> None:
-        """The calendar prints an audit of day found; replaces that day's prints."""
+    def save_calendar_prints(
+        self, day: date, symbols: Sequence[str], prints: Sequence[CalendarPrint]
+    ) -> None:
+        """The calendar prints an audit of symbols on day found: replaces those symbols'
+        prints of that day (even with none), keeps the other symbols'."""
         ...
 
     def save_session(self, record: SessionRecord) -> None:

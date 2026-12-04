@@ -87,7 +87,23 @@ class JsonlTradeRepository:
         ]
         self._replace_lines(self._root / "earnings" / f"seen={seen_on.isoformat()}.jsonl", rows)
 
-    def save_calendar_prints(self, day: date, prints: Sequence[CalendarPrint]) -> None:
+    def save_calendar_prints(
+        self, day: date, symbols: Sequence[str], prints: Sequence[CalendarPrint]
+    ) -> None:
+        path = self._root / "calendar_prints" / f"date={day.isoformat()}.jsonl"
+        audited = set(symbols)
+        try:
+            kept = (
+                [
+                    row
+                    for row in map(json.loads, path.read_text(encoding="utf-8").splitlines())
+                    if row["symbol"] not in audited
+                ]
+                if path.exists()
+                else []
+            )
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            raise RepositoryError(f"cannot read {path}: {error!r}") from error
         rows = [
             {
                 "symbol": p.spread.underlying,
@@ -103,8 +119,7 @@ class JsonlTradeRepository:
             }
             for p in prints
         ]
-        path = self._root / "calendar_prints" / f"date={day.isoformat()}.jsonl"
-        self._replace_lines(path, rows)
+        self._replace_lines(path, [*kept, *rows])
 
     def save_session(self, record: SessionRecord) -> None:
         row = {

@@ -407,15 +407,17 @@ class ExecutionService:
                 except BrokerError as error:
                     ticket = self._recover(pending, client_order_id, spread, deadline, error)
                 sent_at = self.clock.now()
-                # Taken out of the pause that follows: the next step is timed from sent_at.
-                market = self.snapshots.take(spread, deadline)
-                pricing = replace(
-                    pricing,
-                    front=pricing.front or market.front,
-                    back=pricing.back or market.back,
-                    spot=market.spot,
-                    spot_at=market.spot_at,
-                )
+                # Taken out of the pause that follows: the next step is timed from sent_at. Not
+                # for an order already done (a recovered fill): its fill snapshot comes next.
+                if not ticket.is_done:
+                    market = self.snapshots.take(spread, deadline)
+                    pricing = replace(
+                        pricing,
+                        front=pricing.front or market.front,
+                        back=pricing.back or market.back,
+                        spot=market.spot,
+                        spot_at=market.spot_at,
+                    )
             ticket = replace(ticket, priced_from=pricing, position_id=position_id)
             self._record(ticket)
             if ticket.status is OrderStatus.REJECTED:

@@ -19,6 +19,7 @@ build-backend = "uv_build"
 dev = [
     "import-linter>=2.16",
     "mypy>=2.4.1",
+    "psycopg[binary]>=3.3.9",
     "pytest>=9.2.0",
     "ruff>=0.17.4",
     "types-requests>=2.33.0.20261030",
@@ -51,6 +52,7 @@ testpaths = ["tests"]
 addopts = "--strict-markers"
 markers = [
     "integration: hits real external APIs (needs keys in .env)",
+    "postgres: applies the migrations to a real Postgres (needs DATABASE_URL)",
 ]
 
 # Enforces the layer rules mechanically: `uv run lint-imports`.

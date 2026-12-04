@@ -1,7 +1,7 @@
 import logging
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -10,7 +10,7 @@ from evbot.app.scanner import Scanner, SpreadLock, spread_locks
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.domain.events import EarningsEvent
 from evbot.domain.options import OptionContract
-from evbot.domain.orders import OrderIntent
+from evbot.domain.orders import OrderIntent, OrderStatus, OrderTicket
 from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.signals import Signal, Verdict
 from evbot.domain.spreads import CalendarSpread
@@ -79,7 +79,7 @@ class TradingBot:
 
         self._reconcile(today)
         self._wait_until(opens + timedelta(minutes=s.exit_minutes_after_open))
-        self._exit_due_positions(until=scan_at)
+        self._exit_due_positions(until=scan_at, cutoff=cutoff)
         self._wait_until(scan_at)
         if self.clock.now() >= cutoff:
             logger.warning("session reached the entry cutoff %s; no entries today", cutoff)
@@ -90,14 +90,14 @@ class TradingBot:
 
     # Exits
 
-    def _exit_due_positions(self, until: datetime) -> None:
+    def _exit_due_positions(self, until: datetime, cutoff: datetime) -> None:
         while True:
             due = self._due_positions()
             if not due:
                 return
             round_started = self.clock.now()
             for position in due:
-                self._exit(position)
+                self._exit(position, cutoff)
             remaining = self._due_positions()
             if not remaining:
                 return
@@ -119,11 +119,20 @@ class TradingBot:
             if not p.exit_failed and p.exit_at is not None and p.exit_at <= now
         ]
 
-    def _exit(self, position: Position) -> None:
+    def _exit(self, position: Position, cutoff: datetime) -> None:
+        """cutoff is close - 5 today: no exit order is sent, or walked, after it."""
         now = self.clock.now()
+        if now >= cutoff:
+            logger.warning(
+                "%s: past the order cutoff %s; no exit order this session",
+                position.position_id,
+                cutoff,
+            )
+            return
         deadline = self._exit_deadline(position)
         final = now >= deadline
-        walk_deadline = now + FINAL_WALK if final else min(now + EXIT_WALK, deadline)
+        walk = now + FINAL_WALK if final else min(now + EXIT_WALK, deadline)
+        walk_deadline = min(walk, cutoff)
         client_order_id = f"{position.position_id}-close-{now:%Y%m%dT%H%M}"
         try:
             closed, remaining = self.execution.close(
@@ -358,22 +367,8 @@ class TradingBot:
     # Reconciliation
 
     def _reconcile(self, today: date) -> None:
-        """Cancel orders an earlier session left working, then compare holdings."""
-        latest = {t.client_order_id: t for t in self.repository.orders_on(today)}
-        for ticket in latest.values():
-            if ticket.is_done:
-                continue
-            try:
-                current = self.broker.order(ticket)
-                if not current.is_done:
-                    self.broker.cancel(ticket.order_id)
-                    logger.warning(
-                        "cancelled %s (%s), left working by an earlier session",
-                        ticket.client_order_id,
-                        ticket.order_id,
-                    )
-            except PortError as error:
-                logger.error("could not check %s: %s", ticket.client_order_id, error)
+        """Settle every order an earlier session left unfinished, then compare holdings."""
+        self._settle_unfinished_orders(today)
 
         positions = self.repository.open_positions()
         expected: defaultdict[OptionContract, int] = defaultdict(int)
@@ -398,6 +393,95 @@ class TradingBot:
                     expected.get(contract, 0),
                     held.get(contract, 0),
                 )
+
+    def _settle_unfinished_orders(self, today: date) -> None:
+        """Orders whose last saved state is not final, from today's order log and the last
+        earlier one (a day order lives one session; weekends and holidays have no log):
+        pending ones are looked up (never sent: not_sent), working ones are cancelled, and a
+        fill no position shows is adopted."""
+        earlier = [day for day in self.repository.order_days() if day < today]
+        latest: dict[str, OrderTicket] = {}
+        for day in [*earlier[-1:], today]:
+            for ticket in self.repository.orders_on(day):
+                latest[ticket.client_order_id] = ticket
+        queue = [ticket for ticket in latest.values() if not ticket.is_done]
+        settled: set[str] = set()
+        while queue:
+            ticket = queue.pop(0)
+            try:
+                found = self._settle(ticket, settled)
+            except PortError as error:
+                logger.error("could not settle %s: %s", ticket.client_order_id, error)
+                continue
+            if found is not None and found.client_order_id not in latest:
+                latest[found.client_order_id] = found
+                queue.append(found)
+
+    def _settle(self, ticket: OrderTicket, settled: set[str]) -> OrderTicket | None:
+        """Returns a later order of the same walk to settle too, when the broker's record shows
+        this one was replaced by an order no saved state mentions."""
+        cid = ticket.client_order_id
+        if ticket.status is OrderStatus.PENDING:
+            current = self.broker.find_order(cid, ticket.spread)  # follows replacements
+            if current is None:
+                self.repository.save_order(replace(ticket, status=OrderStatus.NOT_SENT))
+                logger.warning("%s never reached the broker; marked not_sent", cid)
+                return None
+        else:
+            current = self.broker.order(ticket)
+        current = replace(current, position_id=ticket.position_id)
+        if current.client_order_id != cid:
+            # Sent, then replaced by a later order of its walk: that one carries any fill.
+            self.repository.save_order(replace(ticket, status=OrderStatus.CANCELLED))
+            return current
+        if current.order_id in settled:
+            return None
+        settled.add(current.order_id)
+        if not current.is_done:
+            self.broker.cancel(current.order_id)
+            current = replace(self.broker.order(current), position_id=ticket.position_id)
+            logger.warning(
+                "cancelled %s (%s), left working by an earlier session", cid, current.order_id
+            )
+        self.repository.save_order(replace(current, priced_from=ticket.priced_from))
+        if current.filled_quantity:
+            self._adopt(current)
+        return None
+
+    def _adopt(self, ticket: OrderTicket) -> None:
+        cid = ticket.client_order_id
+        if ticket.leg is not None:
+            # A legged exit's fill: which part is long back only is not known any more.
+            marked = [
+                p for p in self.repository.open_positions() if p.position_id == ticket.position_id
+            ]
+            for position in marked:
+                self.repository.save_position(position.mark_exit_failed())
+            logger.error(
+                "%s: leg order %s filled %d at the broker but no position shows it; position "
+                "marked exit_failed and no new %s entry until it is resolved by hand",
+                ticket.position_id,
+                cid,
+                ticket.filled_quantity,
+                ticket.spread.underlying,
+            )
+            return
+        day = ticket.submitted_at.astimezone(NEW_YORK).date()
+        exit_session = self.calendar.next_session(day)
+        exit_at = self.calendar.open_time(exit_session) + timedelta(
+            minutes=self.settings.exit_minutes_after_open
+        )
+        adopted = self.execution.adopt(ticket, exit_at)
+        if adopted is None:
+            logger.info("%s: fill already shown by the positions; nothing to adopt", cid)
+        else:
+            logger.warning(
+                "%s: adopted a %s fill of %d at %.2f found at the broker",
+                adopted.position_id,
+                ticket.intent.value,
+                ticket.filled_quantity,
+                ticket.fill_price or 0.0,
+            )
 
     def _wait_until(self, moment: datetime) -> None:
         remaining = (moment - self.clock.now()).total_seconds()

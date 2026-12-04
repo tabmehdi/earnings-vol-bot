@@ -22,6 +22,11 @@ class FakeBroker:
     replacement comes back rejected (Alpaca's documented race). shift_submitted_at_on_read
     returns a re-read order with a slightly different submitted_at, as Alpaca's GET does after
     its POST. reported_fill_time is the fill time the broker reports.
+
+    Failed calls: lost_submit_reply stores the order but raises (a reply lost to a timeout);
+    submit_never_lands raises without storing it; replace_fills_old fills the old order and
+    raises (Alpaca's 422 for an order no longer replaceable); refused_replaces makes that many
+    replaces raise with the old order still live. lookups counts find_order calls.
     """
 
     clock: Clock
@@ -38,6 +43,11 @@ class FakeBroker:
     race_seen_late: bool = False  # with fills_during_replace: rejected on the next check instead
     shift_submitted_at_on_read: bool = False
     reported_fill_time: datetime | None = None
+    lost_submit_reply: bool = False
+    submit_never_lands: bool = False
+    replace_fills_old: bool = False
+    refused_replaces: int = 0
+    lookups: int = 0
     held: dict[OptionContract, int] = field(default_factory=lambda: defaultdict(int))
     orders: dict[str, OrderTicket] = field(default_factory=dict)
     by_client: dict[str, str] = field(default_factory=dict)
@@ -64,6 +74,8 @@ class FakeBroker:
     ) -> OrderTicket:
         if client_order_id in self.by_client:
             raise BrokerError(f"client_order_id {client_order_id} already used")
+        if self.submit_never_lands:
+            raise BrokerError(f"{client_order_id}: ReadTimeout calling the broker")
         refused = self.reject or (
             self.reject_calendar_closes and leg is None and intent is OrderIntent.CLOSE
         )
@@ -83,6 +95,8 @@ class FakeBroker:
         self._chain[ticket.order_id] = ticket.order_id
         self._checks[ticket.order_id] = 0
         self.submitted.append(ticket)
+        if self.lost_submit_reply:
+            raise BrokerError(f"{client_order_id}: ReadTimeout calling the broker")
         return ticket
 
     def order(self, ticket: OrderTicket) -> OrderTicket:
@@ -101,6 +115,7 @@ class FakeBroker:
 
     def find_order(self, client_order_id: str, spread: CalendarSpread) -> OrderTicket | None:
         """Follows the replacement chain to its newest order, as AlpacaBroker does."""
+        self.lookups += 1
         order_id = self.by_client.get(client_order_id)
         if order_id is None:
             return None
@@ -115,6 +130,12 @@ class FakeBroker:
             raise BrokerError(f"order {order_id} is {old.status.value}")
         if client_order_id in self.by_client:
             raise BrokerError(f"client_order_id {client_order_id} already used")
+        if self.replace_fills_old:
+            self._fill(old)
+            raise BrokerError(f"replace {order_id}: HTTP 422 order is not replaceable")
+        if self.refused_replaces > 0:
+            self.refused_replaces -= 1
+            raise BrokerError(f"replace {order_id}: HTTP 422 replace refused")
         new = replace(
             old,
             order_id=f"o{len(self.orders) + 1}",

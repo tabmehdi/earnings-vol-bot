@@ -21,6 +21,10 @@ class TradeRepository(Protocol):
         """Order states saved for orders submitted on day (New York), in saving order."""
         ...
 
+    def order_days(self) -> tuple[date, ...]:
+        """Every day with saved order states, oldest first."""
+        ...
+
     def save_position(self, position: Position) -> None:
         """Stores the position's current state, replacing any earlier one with its id."""
         ...

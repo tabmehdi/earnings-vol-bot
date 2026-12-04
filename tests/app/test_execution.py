@@ -11,6 +11,7 @@ from evbot.domain.options import OptionContract, OptionQuote, OptionRight
 from evbot.domain.orders import OrderIntent, OrderStatus, SpreadLeg
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position
+from evbot.ports.errors import BrokerError
 from evbot.strategy.pricing import MidWalkPolicy
 from tests.fakes.broker import FakeBroker
 from tests.fakes.ports import AdvancingClock, FakeMarketData, InMemoryTradeRepository
@@ -23,6 +24,7 @@ BACK = OptionContract("AAPL", date(2026, 12, 18), 100.0, OptionRight.CALL)
 SPREAD = CalendarSpread(Leg(FRONT, Side.SELL), Leg(BACK, Side.BUY))
 POLICY = MidWalkPolicy(steps=5, step_seconds=20, entry_cap_fraction=0.5)
 DRIFT = 0.05  # warn when the mid moves more than 5% from attempt 0's
+LOOKUPS, LOOKUP_GAP = 5, 2.5  # after a failed call: five lookups over about 10 s
 # Front 1.00/1.20, back 3.00/3.40: open walk 2.10 2.13 2.17 2.21 2.25; close walk
 # 2.10 2.03 1.95 1.88 1.80; natural credit 1.80.
 QUOTES = {
@@ -39,7 +41,11 @@ def service(
     broker = FakeBroker(clock, **broker_options)  # type: ignore[arg-type]
     repository = InMemoryTradeRepository()
     market = FakeMarketData({}, {}, leg_quotes=dict(QUOTES))
-    return ExecutionService(broker, market, POLICY, repository, clock, DRIFT), broker, repository
+    return (
+        ExecutionService(broker, market, POLICY, repository, clock, DRIFT, LOOKUPS, LOOKUP_GAP),
+        broker,
+        repository,
+    )
 
 
 def open_trade(execution: ExecutionService, deadline_minutes: float = 10) -> Position | None:
@@ -61,7 +67,11 @@ def test_fills_at_the_mid_on_the_first_check() -> None:
     assert position.position_id == CID
     assert position.exit_at == EXIT_AT
     assert repository.open_positions() == (position,)
-    assert [o.status for o in repository.orders] == [OrderStatus.WORKING, OrderStatus.FILLED]
+    assert [o.status for o in repository.orders] == [
+        OrderStatus.PENDING,  # written before the submit
+        OrderStatus.WORKING,
+        OrderStatus.FILLED,
+    ]
     assert broker.replaced == []
 
 
@@ -373,7 +383,11 @@ def sequenced(
     clock = AdvancingClock(START)
     broker = FakeBroker(clock, **broker_options)  # type: ignore[arg-type]
     repository = InMemoryTradeRepository()
-    return ExecutionService(broker, market, POLICY, repository, clock, DRIFT), broker, repository
+    return (
+        ExecutionService(broker, market, POLICY, repository, clock, DRIFT, LOOKUPS, LOOKUP_GAP),
+        broker,
+        repository,
+    )
 
 
 def test_an_opening_walk_never_lowers_its_limit_when_the_quotes_dip() -> None:
@@ -419,11 +433,18 @@ def test_a_restart_after_a_crash_mid_walk_resumes_the_live_order() -> None:
     repository = InMemoryTradeRepository()
     crashing = QuoteSequence([dict(QUOTES)], crash_on=4)  # after the submit, -r1 and -r2
     with pytest.raises(Crash):
-        ExecutionService(broker, crashing, POLICY, repository, clock, DRIFT).open(
-            SPREAD, 3, CID, START + timedelta(minutes=10), EXIT_AT
-        )
+        ExecutionService(
+            broker, crashing, POLICY, repository, clock, DRIFT, LOOKUPS, LOOKUP_GAP
+        ).open(SPREAD, 3, CID, START + timedelta(minutes=10), EXIT_AT)
     restarted = ExecutionService(
-        broker, FakeMarketData({}, {}, leg_quotes=dict(QUOTES)), POLICY, repository, clock, DRIFT
+        broker,
+        FakeMarketData({}, {}, leg_quotes=dict(QUOTES)),
+        POLICY,
+        repository,
+        clock,
+        DRIFT,
+        LOOKUPS,
+        LOOKUP_GAP,
     )
 
     restarted.open(SPREAD, 3, CID, START + timedelta(minutes=10), EXIT_AT)
@@ -514,7 +535,9 @@ def test_an_order_is_recorded_once_until_its_state_changes() -> None:
     open_trade(execution)
 
     assert [o.status for o in repository.orders] == [
+        OrderStatus.PENDING,  # written before the submit
         OrderStatus.WORKING,  # submit
+        OrderStatus.PENDING,  # written before the replace
         OrderStatus.WORKING,  # -r1, a new order
         OrderStatus.FILLED,
     ]
@@ -550,7 +573,8 @@ def test_an_opening_limit_never_goes_above_the_current_natural() -> None:
     open_trade(execution)
 
     assert [price for _, price in broker.replaced] == [2.13, 2.15, 2.21, 2.25]
-    third = [o.priced_from for o in repository.orders if o.priced_from][2]
+    # One pricing per attempt; its pending and sent records carry the same one.
+    third = list(dict.fromkeys(o.priced_from for o in repository.orders if o.priced_from))[2]
     assert third is not None and (third.scheduled, third.limit) == (2.17, 2.15)
 
 
@@ -645,3 +669,101 @@ def test_a_natural_below_the_approved_price_is_sent_as_it_is() -> None:
     )
 
     assert [t.limit_price for t in broker.submitted] == [2.40]
+
+
+# Never lose track of an order: a pending record first, and a lookup after a failed call
+
+
+def statuses(repository: InMemoryTradeRepository) -> list[tuple[str, OrderStatus]]:
+    return [(o.client_order_id, o.status) for o in repository.orders]
+
+
+def test_an_order_is_recorded_as_pending_before_it_is_sent() -> None:
+    execution, _, repository = service()
+
+    open_trade(execution)
+
+    first, second = repository.orders[:2]
+    assert (first.status, first.order_id, first.client_order_id) == (
+        OrderStatus.PENDING,
+        f"pending:{CID}",
+        CID,
+    )
+    assert (first.position_id, first.limit_price, first.quantity) == (CID, 2.10, 3)
+    assert second.status is OrderStatus.WORKING and second.position_id == CID
+
+
+def test_a_lost_submit_reply_is_found_by_lookup_and_the_walk_goes_on() -> None:
+    execution, broker, _ = service(lost_submit_reply=True)
+
+    position = open_trade(execution)
+
+    assert len(broker.submitted) == 1  # looked up, never sent twice
+    assert position is not None and position.entry.net_price == 2.10
+
+
+def test_a_replace_refused_because_the_order_filled_takes_that_fill() -> None:
+    execution, _, repository = service(fill_on_check=None, replace_fills_old=True)
+
+    position = open_trade(execution)
+
+    assert position is not None and position.entry.net_price == 2.10
+    assert (f"{CID}-r1", OrderStatus.NOT_SENT) in statuses(repository)
+
+
+def test_a_refused_replace_with_the_old_order_live_goes_on_with_the_old_order() -> None:
+    # Step 1's replace (-r1 at 2.13) is refused; step 2 replaces the old order as -r2 at 2.17.
+    execution, broker, repository = service(fill_at_or_above=2.17, refused_replaces=1)
+
+    position = open_trade(execution)
+
+    assert (f"{CID}-r1", OrderStatus.NOT_SENT) in statuses(repository)
+    assert broker.replace_ids == [f"{CID}-r2"]
+    assert position is not None and position.entry.net_price == 2.17
+
+
+def test_an_order_that_never_reaches_the_broker_is_looked_up_then_raised() -> None:
+    execution, broker, repository = service(submit_never_lands=True)
+
+    with pytest.raises(BrokerError):
+        open_trade(execution)
+
+    assert broker.lookups == 1 + 5  # the restart check, then five lookups
+    assert execution.clock.waited == [2.5, 2.5, 2.5, 2.5]  # type: ignore[attr-defined]
+    assert repository.orders[-1].status is OrderStatus.PENDING  # left for reconciliation
+
+
+def test_lookups_stop_at_the_deadline() -> None:
+    # Deadline 6 s away: lookups at 0, 2.5 and 5 s; the next would come after the deadline.
+    execution, broker, _ = service(submit_never_lands=True)
+
+    with pytest.raises(BrokerError):
+        open_trade(execution, deadline_minutes=0.1)
+
+    assert broker.lookups == 1 + 3
+    assert execution.clock.now() <= START + timedelta(seconds=6)
+
+
+# A partial fill ends the walk: the fill is kept, the rest cancelled, never re-priced
+
+
+def test_a_partly_filled_entry_stops_walking_and_keeps_the_fill() -> None:
+    execution, broker, _ = service(fill_on_check=1, partial_fill=1)
+
+    position = open_trade(execution)
+
+    assert position is not None and position.entry.quantity == 1
+    assert broker.replaced == []
+    assert broker.cancelled
+
+
+def test_a_partly_filled_exit_leaves_the_rest_open_for_the_next_round() -> None:
+    execution, broker, repository = service(fill_on_check=1, partial_fill=1)
+
+    closed, remaining = close_trade(execution)
+
+    assert closed is not None and closed.entry.quantity == 1 and not closed.is_open
+    assert remaining is not None and remaining.entry.quantity == 2
+    assert remaining.exit_at == EXIT_AT and not remaining.exit_failed
+    assert repository.open_positions() == (remaining,)
+    assert broker.replaced == []

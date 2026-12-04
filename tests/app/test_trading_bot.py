@@ -154,7 +154,7 @@ def harness(
         fallback_rate=0.045,
     )
     pricing = MidWalkPolicy(steps=5, step_seconds=20, entry_cap_fraction=0.5)
-    execution = ExecutionService(broker, market, pricing, repository, clock, 0.05)
+    execution = ExecutionService(broker, market, pricing, repository, clock, 0.05, 5, 2.5)
     bot = TradingBot(
         clock,
         calendar,
@@ -836,3 +836,140 @@ def test_holdings_that_do_not_match_positions_are_logged(caplog: pytest.LogCaptu
     h.bot.run_session()
 
     assert "TSLA" in caplog.text and "mismatch" in caplog.text
+
+
+# Partial exits and the order cutoff
+
+
+def test_a_partly_filled_exit_is_retried_until_the_whole_position_is_closed() -> None:
+    repository = InMemoryTradeRepository()
+    repository.save_position(replace(held_position(), entry=Fill(2.00, 3, at(WED, 15, 45))))
+    h = harness(events=(), repository=repository, partial_fill=1)
+
+    h.bot.run_session()
+
+    assert h.repository.open_positions() == ()
+    assert sorted(h.repository.positions) == [
+        "AAPL-2026-11-19-open",
+        "AAPL-2026-11-19-open:2-1",
+        "AAPL-2026-11-19-open:3-1",
+    ]
+    assert len(closes(h)) == 3  # one per 15-minute round, 1 contract each
+
+
+def test_no_exit_order_is_sent_after_close_minus_5_on_an_early_close() -> None:
+    sessions = {**SESSIONS, THU: (at(THU, 9, 30), at(THU, 13))}
+    repository = InMemoryTradeRepository()
+    repository.save_position(held_position())
+    h = harness(start=at(THU, 12, 56), events=(), repository=repository)
+    h.bot = replace(h.bot, calendar=FakeTradingCalendar(sessions))
+
+    h.bot.run_session()
+
+    assert closes(h) == []
+    assert len(h.repository.open_positions()) == 1
+
+
+# Reconciliation of orders an earlier session lost track of
+
+
+def lost_order(
+    h: Harness,
+    intent: OrderIntent,
+    position_id: str,
+    client_order_id: str,
+    recorded_at: datetime,
+    leg: SpreadLeg | None = None,
+    reaches_broker: bool = True,
+) -> None:
+    """A pending record whose reply was lost; the broker has the order, filled, or never got it."""
+    spread = held_position().spread
+    if reaches_broker:
+        sent = h.broker.submit(spread, intent, 1, 2.0, client_order_id, leg=leg)
+        h.broker.order(sent)  # fills on its first check
+    h.repository.save_order(
+        OrderTicket(
+            f"pending:{client_order_id}",
+            client_order_id,
+            spread,
+            intent,
+            1,
+            2.0,
+            OrderStatus.PENDING,
+            recorded_at,
+            leg=leg,
+            position_id=position_id,
+        )
+    )
+
+
+def latest_status(h: Harness, client_order_id: str) -> OrderStatus:
+    return [o for o in h.repository.orders if o.client_order_id == client_order_id][-1].status
+
+
+def test_a_filled_open_from_the_last_day_with_an_order_log_is_adopted() -> None:
+    # The last order log is from Friday the 13th, several sessions back, not yesterday.
+    h = harness(events=())
+    entry_id = "AAPL-2026-11-16-open"
+    lost_order(h, OrderIntent.OPEN, entry_id, entry_id, datetime(2026, 11, 13, 15, 45, tzinfo=NY))
+
+    h.bot.run_session()
+
+    adopted = h.repository.positions[entry_id]
+    assert (adopted.entry.quantity, adopted.entry.net_price) == (1, 2.0)
+    assert latest_status(h, entry_id) is OrderStatus.FILLED
+
+
+def test_a_pending_order_the_broker_never_got_is_marked_not_sent() -> None:
+    h = harness(events=())
+    entry_id = "AAPL-2026-11-19-open"
+    lost_order(h, OrderIntent.OPEN, entry_id, entry_id, at(WED, 15, 45), reaches_broker=False)
+
+    h.bot.run_session()
+
+    assert latest_status(h, entry_id) is OrderStatus.NOT_SENT
+    assert h.repository.positions == {}
+
+
+def test_a_filled_close_found_at_reconcile_closes_its_position() -> None:
+    position = held_position(exit_at=at(FRI, 9, 45))  # not due today
+    h = harness(events=())
+    h.repository.save_position(position)
+    close_id = f"{position.position_id}-close-20261118T0945"
+    lost_order(h, OrderIntent.CLOSE, position.position_id, close_id, at(WED, 9, 45))
+
+    h.bot.run_session()
+
+    closed = h.repository.positions[position.position_id]
+    assert closed.exit is not None and closed.exit.net_price == 2.0
+    assert h.repository.open_positions() == ()
+
+
+def test_a_filled_open_already_shown_by_a_position_is_not_adopted_twice() -> None:
+    position = held_position(exit_at=at(FRI, 9, 45))
+    h = harness(events=())
+    h.repository.save_position(position)
+    lost_order(h, OrderIntent.OPEN, position.position_id, position.position_id, at(WED, 15, 45))
+
+    h.bot.run_session()
+
+    assert list(h.repository.positions) == [position.position_id]
+    assert h.repository.positions[position.position_id].entry == position.entry
+
+
+def test_a_leg_fill_found_at_reconcile_needs_a_hand_and_blocks_the_symbol(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    position = held_position(exit_at=at(FRI, 9, 45))
+    h = harness()  # AAPL is RECOMMENDED again today
+    h.repository.save_position(position)
+    leg_id = f"{position.position_id}-close-20261118T0945-front"
+    lost_order(h, OrderIntent.CLOSE, position.position_id, leg_id, at(WED, 9, 45), SpreadLeg.FRONT)
+
+    with caplog.at_level(logging.ERROR):
+        h.bot.run_session()
+
+    (blocked,) = h.repository.open_positions()
+    assert blocked.exit_failed
+    assert "leg order" in caplog.text and leg_id in caplog.text
+    assert opens(h) == []  # no new entry on AAPL while it is unresolved

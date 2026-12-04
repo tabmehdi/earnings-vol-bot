@@ -2,7 +2,7 @@ import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from evbot.domain.options import OptionContract, OptionQuote
 from evbot.domain.orders import (
@@ -17,7 +17,7 @@ from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position, SpreadCostEstimate
 from evbot.ports.broker import Broker
 from evbot.ports.clock import Clock
-from evbot.ports.errors import PortError
+from evbot.ports.errors import BrokerError, PortError
 from evbot.ports.market_data import MarketDataProvider
 from evbot.ports.trade_repository import TradeRepository
 from evbot.strategy.pricing import PricingPolicy
@@ -47,6 +47,11 @@ class ExecutionService:
     limit never rises above it. Replacements get client ids <base>-r1, -r2..., and a restart finds
     the live order through the broker's replacement chain and carries on the walk.
 
+    Every order is recorded as pending before it is sent. If a submit or replace fails (a
+    lost reply, a refusal, an order that filled first), the broker is asked what happened and
+    the walk goes on from there; a pending record nothing explains is left for the session's
+    reconciliation. A partial fill ends the walk: the rest is cancelled, never re-priced.
+
     A close goes out as one calendar (mleg) order. If the broker refuses it, the calendar is
     closed leg by leg: first the short front is bought back (that removes the assignment
     risk), then the long back is sold, each with its own walk. A position whose front is
@@ -60,6 +65,8 @@ class ExecutionService:
     repository: TradeRepository
     clock: Clock
     max_quote_drift_pct: float
+    lookup_attempts: int
+    lookup_gap_seconds: float
 
     def open(
         self,
@@ -88,6 +95,7 @@ class ExecutionService:
             deadline,
             at_natural,
             ceiling=max_price,
+            position_id=position_id,
         )
         filled = self._calendar_fill(outcome)
         if filled is None:
@@ -110,7 +118,13 @@ class ExecutionService:
             return self._sell_back(position, client_order_id, deadline, at_natural)
         quantity = position.entry.quantity
         outcome = self._work(
-            position.spread, OrderIntent.CLOSE, quantity, client_order_id, deadline, at_natural
+            position.spread,
+            OrderIntent.CLOSE,
+            quantity,
+            client_order_id,
+            deadline,
+            at_natural,
+            position_id=position.position_id,
         )
         if outcome.ticket is not None and outcome.ticket.status is OrderStatus.REJECTED:
             logger.warning(
@@ -136,6 +150,7 @@ class ExecutionService:
             deadline,
             at_natural,
             SpreadLeg.FRONT,
+            position_id=position.position_id,
         )
         bought = self._leg_fill(outcome, position.spread.front.contract)
         if bought is None:
@@ -167,6 +182,7 @@ class ExecutionService:
             deadline,
             at_natural,
             SpreadLeg.BACK,
+            position_id=position.position_id,
         )
         sold = self._leg_fill(outcome, position.spread.back.contract)
         if sold is None:
@@ -181,6 +197,33 @@ class ExecutionService:
             back=sold.back,
         )
         return self._closed(position, exit_fill)
+
+    # Fills found by reconciliation
+
+    def adopt(self, ticket: OrderTicket, exit_at: datetime) -> Position | None:
+        """Applies a calendar order's fill that no position shows yet, found after a lost reply
+        or a crash: an open fill becomes a position (exiting at exit_at), a close fill closes or
+        splits its position. Returns the position made or closed, or None when nothing applies
+        (a position already shows the open, or the close's position is not open any more)."""
+        fill = self._calendar_fill(_Outcome(ticket, None))
+        if fill is None or ticket.leg is not None:
+            return None
+        position_id = ticket.position_id
+        open_now = self.repository.open_positions()
+        if ticket.intent is OrderIntent.OPEN:
+            if any(
+                p.position_id == position_id or p.position_id.startswith(f"{position_id}:")
+                for p in open_now
+            ):
+                return None
+            position = Position(ticket.spread, fill, position_id=position_id, exit_at=exit_at)
+            self.repository.save_position(position)
+            return position
+        held = [p for p in open_now if p.position_id == position_id and not p.long_back_only]
+        if not held or fill.quantity > held[0].entry.quantity:
+            return None
+        closed, _ = self._closed(held[0], fill)
+        return closed
 
     def _closed(
         self, position: Position, exit_fill: Fill
@@ -207,8 +250,11 @@ class ExecutionService:
         at_natural: bool,
         leg: SpreadLeg | None = None,
         ceiling: float | None = None,
+        position_id: str = "",
     ) -> _Outcome:
         ticket = self.broker.find_order(client_order_id, spread)
+        if ticket is not None:
+            ticket = replace(ticket, position_id=position_id)
         if ticket is not None and ticket.is_done:
             # This order already ran (e.g. before a restart); never send it twice.
             return _Outcome(ticket, None)
@@ -284,15 +330,7 @@ class ExecutionService:
                 _prices_of(quotes, spread.front.contract),
                 _prices_of(quotes, spread.back.contract),
             )
-            if ticket is None:
-                ticket = self.broker.submit(
-                    spread, intent, quantity, price, client_order_id, leg=leg
-                )
-            elif price != ticket.limit_price:
-                replacements += 1
-                replaced = ticket
-                ticket = self.broker.replace(ticket, price, f"{client_order_id}-r{replacements}")
-            else:
+            if ticket is not None and price == ticket.limit_price:
                 logger.info(
                     "%s: holding at %.2f (step %.2f, natural now %.2f)",
                     client_order_id,
@@ -300,7 +338,37 @@ class ExecutionService:
                     scheduled,
                     natural,
                 )
-            ticket = replace(ticket, priced_from=pricing)
+            else:
+                if ticket is None:
+                    sent_id = client_order_id
+                else:
+                    replacements += 1
+                    sent_id = f"{client_order_id}-r{replacements}"
+                    replaced = ticket
+                pending = OrderTicket(
+                    f"pending:{sent_id}",
+                    sent_id,
+                    spread,
+                    intent,
+                    quantity,
+                    price,
+                    OrderStatus.PENDING,
+                    self.clock.now(),
+                    leg=leg,
+                    priced_from=pricing,
+                    position_id=position_id,
+                )
+                self.repository.save_order(pending)  # first, so a lost reply is never lost
+                try:
+                    if ticket is None:
+                        ticket = self.broker.submit(
+                            spread, intent, quantity, price, client_order_id, leg=leg
+                        )
+                    else:
+                        ticket = self.broker.replace(ticket, price, sent_id)
+                except BrokerError as error:
+                    ticket = self._recover(pending, client_order_id, spread, deadline, error)
+            ticket = replace(ticket, priced_from=pricing, position_id=position_id)
             self.repository.save_order(ticket)
             if ticket.status is OrderStatus.REJECTED:
                 earlier = self._earlier_fill(replaced)
@@ -308,8 +376,9 @@ class ExecutionService:
                     return _Outcome(earlier, self._quotes_or(contracts, quotes))
                 logger.warning("%s: rejected at %.2f", client_order_id, price)
                 return _Outcome(ticket, None)
-            self._pause(deadline)
-            ticket = self._check(ticket)
+            if not ticket.is_done and ticket.status is not OrderStatus.PARTIALLY_FILLED:
+                self._pause(deadline)
+                ticket = self._check(ticket)
             if ticket.status is OrderStatus.FILLED:
                 return _Outcome(ticket, self._quotes_or(contracts, quotes))
             if ticket.status is OrderStatus.REJECTED:
@@ -321,6 +390,15 @@ class ExecutionService:
                 logger.warning("%s: order ended as %s", client_order_id, ticket.status.value)
                 filled = ticket.filled_quantity > 0
                 return _Outcome(ticket, self._quotes_or(contracts, quotes) if filled else None)
+            if ticket.status is OrderStatus.PARTIALLY_FILLED:
+                # Never re-price a partly filled order: a replacement may not carry its fills.
+                logger.info(
+                    "%s: %d of %d filled; cancelling the rest",
+                    client_order_id,
+                    ticket.filled_quantity,
+                    ticket.quantity,
+                )
+                break
         if ticket is not None and not ticket.is_done:
             self.broker.cancel(ticket.order_id)
             ticket = self._check(ticket)
@@ -381,10 +459,58 @@ class ExecutionService:
         )
         return earlier
 
+    def _recover(
+        self,
+        pending: OrderTicket,
+        base_id: str,
+        spread: CalendarSpread,
+        deadline: datetime,
+        error: BrokerError,
+    ) -> OrderTicket:
+        """After a failed submit or replace, the broker's own record says what happened. A
+        replace that never took leaves the order found (live or filled) in charge, and its
+        pending record is marked not_sent. Nothing found: the error stands, and the pending
+        record is left for the session's reconciliation."""
+        logger.warning("%s: %s; looking the order up", pending.client_order_id, error)
+        found = self._look_up(base_id, spread, deadline)
+        if found is None:
+            logger.error(
+                "%s: not found at the broker; left pending for reconciliation",
+                pending.client_order_id,
+            )
+            raise error
+        if found.client_order_id != pending.client_order_id:
+            self.repository.save_order(replace(pending, status=OrderStatus.NOT_SENT))
+        return found
+
+    def _look_up(
+        self, base_id: str, spread: CalendarSpread, deadline: datetime
+    ) -> OrderTicket | None:
+        """The order by its base id (following replacements), retried a few times; never
+        waiting past the deadline."""
+        gap = timedelta(seconds=self.lookup_gap_seconds)
+        for attempt in range(self.lookup_attempts):
+            if attempt:
+                if self.clock.now() + gap > deadline:
+                    break
+                self.clock.wait(self.lookup_gap_seconds)
+            try:
+                found = self.broker.find_order(base_id, spread)
+            except PortError as error:
+                logger.warning("%s: lookup failed (%s)", base_id, error)
+                continue
+            if found is not None:
+                return found
+        return None
+
     def _check(self, ticket: OrderTicket) -> OrderTicket:
         """The order's state now, saved only when it changed. The broker's re-read can differ
         in details such as submitted_at's microseconds, which are not a change."""
-        current = replace(self.broker.order(ticket), priced_from=ticket.priced_from)
+        current = replace(
+            self.broker.order(ticket),
+            priced_from=ticket.priced_from,
+            position_id=ticket.position_id,
+        )
         if _state(current) != _state(ticket):
             self.repository.save_order(current)
         return current

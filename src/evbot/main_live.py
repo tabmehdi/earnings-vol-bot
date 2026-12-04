@@ -192,6 +192,8 @@ def build_trading_bot(
         scanner.repository,
         clock,
         execution_config.max_quote_drift_pct,
+        execution_config.order_lookup_attempts,
+        execution_config.order_lookup_gap_seconds,
     )
     return TradingBot(
         clock,

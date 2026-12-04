@@ -65,6 +65,18 @@ class JsonlTradeRepository:
         except (OSError, KeyError, TypeError, ValueError) as error:
             raise RepositoryError(f"cannot read orders for {day}: {error!r}") from error
 
+    def order_days(self) -> tuple[date, ...]:
+        folder = self._trades / "orders"
+        try:
+            return tuple(
+                sorted(
+                    date.fromisoformat(path.stem.removeprefix("date="))
+                    for path in folder.glob("date=*.jsonl")
+                )
+            )
+        except ValueError as error:
+            raise RepositoryError(f"unexpected order log name in {folder}: {error!r}") from error
+
     def save_position(self, position: Position) -> None:
         if not position.position_id:
             raise RepositoryError("a position needs an id to be stored")
@@ -304,6 +316,7 @@ def _order_fields(ticket: OrderTicket) -> dict[str, Any]:
         "leg": None if ticket.leg is None else ticket.leg.value,
         "priced_from": _pricing_fields(ticket.priced_from),
         "broker_filled_at": _time_text(ticket.broker_filled_at),
+        "position_id": ticket.position_id,
     }
 
 
@@ -352,6 +365,7 @@ def _order(fields: dict[str, Any]) -> OrderTicket:
         # Both absent in records written before per-attempt pricing.
         _pricing(fields.get("priced_from")),
         _time(fields.get("broker_filled_at")),
+        fields.get("position_id", ""),  # absent before write-ahead records
     )
 
 

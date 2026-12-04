@@ -100,7 +100,7 @@ def test_split_keeps_the_entry_price_on_both_parts() -> None:
 
     assert (closing.entry.quantity, staying.entry.quantity) == (1, 2)
     assert closing.entry.net_price == staying.entry.net_price == 2.00
-    assert closing.position_id == "p-1:1"
+    assert closing.position_id == "p-1:3-1"
     assert staying.position_id == "p-1"
 
 
@@ -191,3 +191,16 @@ def test_a_position_keeps_its_entry_spread_cost_estimate() -> None:
     position = Position(SPREAD, Fill(2.00, 3, OPENED), spread_cost=estimate)
 
     assert position.close(Fill(2.50, 3, CLOSED)).spread_cost == estimate
+
+
+def test_two_partial_exits_of_the_same_size_keep_separate_ids() -> None:
+    position = replace(open_position(quantity=3), position_id="p-1")
+
+    first, rest = position.split(1)
+    second, last = rest.split(1)
+
+    assert (first.position_id, second.position_id, last.position_id) == (
+        "p-1:3-1",
+        "p-1:2-1",
+        "p-1",
+    )

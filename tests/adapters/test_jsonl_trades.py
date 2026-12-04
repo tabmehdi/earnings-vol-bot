@@ -200,3 +200,38 @@ def test_a_position_keeps_its_spread_cost_estimate(tmp_path: Path) -> None:
     repo.save_position(estimated)
 
     assert repo.open_positions() == (estimated,)
+
+
+def test_a_pending_order_keeps_its_position_id(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    pending = OrderTicket(
+        "pending:AAPL-2026-11-20-open",
+        "AAPL-2026-11-20-open",
+        SPREAD,
+        OrderIntent.OPEN,
+        3,
+        2.05,
+        OrderStatus.PENDING,
+        OPENED,
+        position_id="AAPL-2026-11-20-open",
+    )
+
+    repo.save_order(pending)
+    repo.save_order(replace(pending, status=OrderStatus.NOT_SENT))
+
+    assert repo.orders_on(date(2026, 11, 19)) == (
+        pending,
+        replace(pending, status=OrderStatus.NOT_SENT),
+    )
+
+
+def test_order_days_are_the_days_with_an_order_log(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    ticket = OrderTicket(
+        "o-1", "c-1", SPREAD, OrderIntent.OPEN, 1, 2.0, OrderStatus.WORKING, OPENED
+    )
+    repo.save_order(ticket)
+    repo.save_order(replace(ticket, submitted_at=OPENED + timedelta(days=6)))
+
+    assert repo.order_days() == (date(2026, 11, 19), date(2026, 11, 25))
+    assert repository(tmp_path / "empty").order_days() == ()

@@ -62,6 +62,8 @@ walk_steps = 5
 walk_step_seconds = 20
 entry_cap_fraction = 0.5       # entries never pay more than mid + 50% of half-width
 max_quote_drift_pct = 0.05     # log (only) when a walk's mid moves this far from attempt 0's
+order_lookup_attempts = 5      # after a failed submit or replace, look the order up
+order_lookup_gap_seconds = 2.5 # this far apart (about 10 s in all)
 
 [risk]
 # While paper trading, the spread-cost check only logs: indicative quotes are far

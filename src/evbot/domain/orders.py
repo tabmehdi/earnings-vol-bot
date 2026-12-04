@@ -17,6 +17,8 @@ class SpreadLeg(Enum):
 
 
 class OrderStatus(Enum):
+    PENDING = "pending"  # written before a submit or replace, so a lost reply is never lost
+    NOT_SENT = "not_sent"  # a pending order the broker never received
     WORKING = "working"
     PARTIALLY_FILLED = "partially_filled"
     FILLED = "filled"
@@ -24,7 +26,9 @@ class OrderStatus(Enum):
     REJECTED = "rejected"
 
 
-DONE = frozenset({OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED})
+DONE = frozenset(
+    {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED, OrderStatus.NOT_SENT}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +74,7 @@ class OrderTicket:
     leg: SpreadLeg | None = None
     priced_from: OrderPricing | None = None  # set by us, never by the broker
     broker_filled_at: datetime | None = None  # the broker's own fill time
+    position_id: str = ""  # set by us: the position this order opens or closes
 
     def __post_init__(self) -> None:
         if self.submitted_at.utcoffset() is None:

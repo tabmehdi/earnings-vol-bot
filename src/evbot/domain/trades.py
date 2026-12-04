@@ -102,7 +102,8 @@ class Position:
                 self,
                 entry=replace(self.entry, quantity=quantity),
                 front_closed=None if front is None else replace(front, quantity=quantity),
-                position_id=f"{self.position_id}:{quantity}",
+                # The size before the split keeps every part's id unique: it only shrinks.
+                position_id=f"{self.position_id}:{self.entry.quantity}-{quantity}",
             ),
             replace(
                 self,

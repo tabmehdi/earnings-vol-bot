@@ -93,6 +93,8 @@ class ExecutionConfig:
     walk_step_seconds: float
     entry_cap_fraction: float
     max_quote_drift_pct: float
+    order_lookup_attempts: int
+    order_lookup_gap_seconds: float
 
 
 @dataclass(frozen=True, slots=True)

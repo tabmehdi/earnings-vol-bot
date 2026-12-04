@@ -157,6 +157,9 @@ class InMemoryTradeRepository:
     def orders_on(self, day: date) -> tuple[OrderTicket, ...]:
         return tuple(o for o in self.orders if o.submitted_at.astimezone(NEW_YORK).date() == day)
 
+    def order_days(self) -> tuple[date, ...]:
+        return tuple(sorted({o.submitted_at.astimezone(NEW_YORK).date() for o in self.orders}))
+
     def save_position(self, position: Position) -> None:
         self.positions[position.position_id] = position
 

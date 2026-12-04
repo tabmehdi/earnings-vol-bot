@@ -3,12 +3,12 @@ from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
-from zoneinfo import ZoneInfo
 
 from evbot.app.execution import ExecutionService
 from evbot.app.scanner import Scanner, SpreadLock, spread_locks
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.domain.events import EarningsEvent
+from evbot.domain.market_time import NEW_YORK
 from evbot.domain.options import OptionContract
 from evbot.domain.orders import OrderIntent, OrderStatus, OrderTicket
 from evbot.domain.scans import ScanKind, ScanRecord
@@ -24,7 +24,6 @@ from evbot.ports.trading_calendar import TradingCalendar
 from evbot.strategy.risk import RiskManager
 from evbot.strategy.sizing import FixedRiskSizer
 
-NEW_YORK = ZoneInfo("America/New_York")
 EXIT_WALK = timedelta(minutes=5)  # time given to one exit attempt's price walk
 FINAL_WALK = timedelta(minutes=2)  # the single natural-price attempt at the deadline
 

@@ -4,8 +4,8 @@ import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from zoneinfo import ZoneInfo
 
+from evbot.domain.market_time import NEW_YORK
 from evbot.domain.options import OptionContract, OptionTrade
 from evbot.domain.scans import ScanRecord
 from evbot.domain.signals import LegPrices, Signal, Verdict
@@ -13,8 +13,6 @@ from evbot.domain.spreads import CalendarSpread
 from evbot.ports.errors import PortError
 from evbot.ports.option_trades import OptionTradeHistory
 from evbot.ports.trade_repository import TradeRepository
-
-NEW_YORK = ZoneInfo("America/New_York")
 
 
 @dataclass(frozen=True, slots=True)

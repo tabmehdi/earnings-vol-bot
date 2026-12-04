@@ -442,7 +442,7 @@ class ExecutionService:
                 return self.pricing.natural(intent, front, back)
             return self.pricing.limit(intent, attempt, front, back)
         traded = _leg(spread, leg)
-        side = traded.side if intent is OrderIntent.OPEN else _opposite(traded.side)
+        side = traded.side if intent is OrderIntent.OPEN else traded.side.opposite
         quote = quotes[traded.contract]
         if attempt is None:
             return self.pricing.leg_natural(side, quote)
@@ -608,7 +608,7 @@ def _pays(spread: CalendarSpread, intent: OrderIntent, leg: SpreadLeg | None) ->
     if leg is None:
         return intent is OrderIntent.OPEN
     side = _leg(spread, leg).side
-    return (side if intent is OrderIntent.OPEN else _opposite(side)) is Side.BUY
+    return (side if intent is OrderIntent.OPEN else side.opposite) is Side.BUY
 
 
 def _mid(spread: CalendarSpread, leg: SpreadLeg | None, quotes: Quotes) -> float:
@@ -642,10 +642,6 @@ def _traded(spread: CalendarSpread, leg: SpreadLeg | None) -> tuple[OptionContra
 
 def _leg(spread: CalendarSpread, leg: SpreadLeg) -> Leg:
     return spread.front if leg is SpreadLeg.FRONT else spread.back
-
-
-def _opposite(side: Side) -> Side:
-    return Side.BUY if side is Side.SELL else Side.SELL
 
 
 def _leg_prices(quote: OptionQuote) -> LegPrices:

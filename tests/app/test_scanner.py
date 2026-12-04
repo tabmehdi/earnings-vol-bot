@@ -245,40 +245,6 @@ def test_no_deadline_when_no_report_can_be_scheduled() -> None:
 # When the scheduled scan should not run
 
 
-def test_skip_on_a_market_holiday() -> None:
-    scanner, _, _ = scanner_for((), now=datetime(2026, 11, 26, 15, 25, tzinfo=NEW_YORK))
-
-    reason = scanner.skip_reason()
-
-    assert reason is not None
-    assert "2026-11-26" in reason
-
-
-def test_skip_when_a_scheduled_scan_is_already_recorded_today() -> None:
-    scanner, _, repository = scanner_for((AAPL,))
-    scanner.run(scanner.find_reports(), ScanKind.SCHEDULED)
-
-    reason = scanner.skip_reason()
-
-    assert reason is not None
-    assert "already" in reason
-    assert len(repository.scans) == 1
-
-
-def test_a_preview_scan_does_not_block_the_scheduled_one() -> None:
-    scanner, _, _ = scanner_for((AAPL,))
-    scanner.run(scanner.find_reports(), ScanKind.PREVIEW)
-
-    assert scanner.skip_reason() is None
-
-
-def test_no_skip_on_a_normal_session() -> None:
-    scanner, _, _ = scanner_for(())
-
-    assert scanner.skip_reason() is None
-    assert HOLIDAY not in SESSIONS
-
-
 # Risk-free rate
 
 

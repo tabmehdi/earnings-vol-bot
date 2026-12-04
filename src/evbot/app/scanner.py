@@ -90,17 +90,6 @@ class Scanner:
     fallback_rate: float
     rates: RiskFreeRateProvider | None = None
 
-    def skip_reason(self) -> str | None:
-        """Why the scheduled scan should not run now, or None if it should."""
-        today = self.clock.now().date()
-        try:
-            self.trading_calendar.close_time(today)
-        except TradingCalendarError:
-            return f"{today} is not a trading session"
-        if any(scan.kind is ScanKind.SCHEDULED for scan in self.repository.scans_on(today)):
-            return f"a scheduled scan is already recorded for {today}"
-        return None
-
     def find_reports(self) -> ScanUniverse:
         today = self.clock.now().date()
         next_session = self.trading_calendar.next_session(today)

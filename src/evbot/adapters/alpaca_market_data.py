@@ -2,16 +2,15 @@ from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from evbot.adapters.http_client import HttpRequestError, JsonGetter
+from evbot.domain.market_time import NEW_YORK
 from evbot.domain.options import OptionChain, OptionContract, OptionQuote, OptionRight
 from evbot.domain.prices import Bar, PriceHistory
 from evbot.domain.snapshots import ChainSnapshot, DataFeeds
 from evbot.ports.clock import Clock
 from evbot.ports.errors import MarketDataError
 
-NEW_YORK = ZoneInfo("America/New_York")
 STANDARD_CONTRACT_SIZE = 100
 SNAPSHOT_PAGE_LIMIT = 1_000
 CONTRACT_PAGE_LIMIT = 10_000

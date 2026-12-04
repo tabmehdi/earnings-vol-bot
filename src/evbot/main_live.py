@@ -26,7 +26,6 @@ from evbot.adapters.parquet_snapshot_store import ParquetSnapshotStore
 from evbot.adapters.rate_limiter import TokenBucket
 from evbot.app.execution import ExecutionService
 from evbot.app.quote_audit import (
-    NEW_YORK,
     AuditReport,
     ContractAudit,
     QuoteAudit,
@@ -38,6 +37,7 @@ from evbot.app.trade_scheduler import TradeScheduler
 from evbot.app.trading_bot import SessionSettings, TradingBot
 from evbot.config import MarketDataConfig, StrategyConfig, load_config
 from evbot.domain.events import EarningsEvent, ReportTiming
+from evbot.domain.market_time import NEW_YORK
 from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.signals import Signal, Verdict
 from evbot.domain.snapshots import DataFeeds
@@ -418,7 +418,6 @@ def _rate_text(scan: ScanRecord) -> str:
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="evbot.main_live")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("scan", help="the unattended daily scan; logs to the logs folder")
     commands.add_parser(
         "session", help="the trading day: exits, scan and paper entries; logs to the logs folder"
     )
@@ -461,8 +460,6 @@ def main(argv: Sequence[str] | None = None) -> None:
     config = load_config()
     if args.command == "session":
         _run_session(config, key_id, secret_key, fred_key)
-    elif args.command == "scan":
-        _run_scheduled(config, key_id, secret_key, fred_key)
     else:
         _run_preview(config, key_id, secret_key, fred_key, tickers, args.limit)
 
@@ -513,59 +510,6 @@ def _run_preview(
         scan = scanner.run(universe, kind, limit)
     print(format_report(scan))
     print(format_summary(scan, alpaca_http.request_count, nasdaq_http.request_count))
-
-
-def _run_scheduled(
-    config: StrategyConfig, key_id: str, secret_key: str, fred_key: str | None
-) -> None:
-    clock = MarketClock()
-    today = clock.now().date()
-    handlers = _log_to(Path(config.storage.logs_dir) / f"scan_{today:%Y-%m-%d}.log")
-    lock = ScanLock(Path(config.storage.locks_dir) / f"scan_{today:%Y-%m-%d}.lock")
-    try:
-        if not lock.acquire():
-            logger.info("another scan is running (lock %s); exiting", lock.path)
-            return
-        _scheduled_scan(config, clock, today, (key_id, secret_key, fred_key))
-    except Exception:
-        logger.exception("scan failed")
-        raise SystemExit(1) from None
-    finally:
-        lock.release()
-        for handler in handlers:
-            logger.removeHandler(handler)
-            handler.close()
-
-
-def _scheduled_scan(
-    config: StrategyConfig,
-    clock: MarketClock,
-    today: date,
-    keys: tuple[str, str, str | None],
-) -> None:
-    key_id, secret_key, fred_key = keys
-    logger.info("scan started for %s", today)
-    market = config.market_data
-    with (
-        requests.Session() as alpaca_session,
-        requests.Session() as nasdaq_session,
-        requests.Session() as fred_session,
-    ):
-        alpaca_http = build_http(market, alpaca_session, market.alpaca_requests_per_minute)
-        nasdaq_http = build_http(market, nasdaq_session, market.nasdaq_requests_per_minute)
-        rates = build_rates(market, fred_session, fred_key)
-        scanner = build_scanner(config, clock, alpaca_http, nasdaq_http, key_id, secret_key, rates)
-        reason = scanner.skip_reason()
-        if reason is not None:
-            logger.info("skipped: %s", reason)
-            return
-        universe = scanner.find_reports()
-        for line in format_universe(universe).splitlines():
-            logger.info(line)
-        scan = scanner.run(universe, ScanKind.SCHEDULED)
-    logger.info(format_summary(scan, alpaca_http.request_count, nasdaq_http.request_count))
-    if scan.finished_before_entry is False:
-        logger.warning("scan finished after the earliest entry time %s", scan.entry_deadline)
 
 
 def _run_session(

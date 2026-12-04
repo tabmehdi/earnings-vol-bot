@@ -258,15 +258,11 @@ def _which_leg(contract: OptionContract, spread: CalendarSpread) -> SpreadLeg:
 
 def _side(leg_side: Side, intent: OrderIntent) -> Side:
     """This leg's order side: as in the calendar to open it, the opposite to close it."""
-    return leg_side if intent is OrderIntent.OPEN else _opposite(leg_side)
+    return leg_side if intent is OrderIntent.OPEN else leg_side.opposite
 
 
 def _signed(price: float, intent: OrderIntent) -> str:
     return f"{price:.2f}" if intent is OrderIntent.OPEN else f"{-price:.2f}"
-
-
-def _opposite(side: Side) -> Side:
-    return Side.BUY if side is Side.SELL else Side.SELL
 
 
 def _contract(symbol: str) -> OptionContract:

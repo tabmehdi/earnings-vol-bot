@@ -1,10 +1,9 @@
-import math
 from datetime import date, timedelta
 
 import pytest
 
 from evbot.domain.prices import Bar, PriceHistory
-from evbot.strategy.volatility import CloseToCloseEstimator, YangZhangEstimator
+from evbot.strategy.volatility import YangZhangEstimator
 
 OHLC = (
     (100.0, 101.5, 99.5, 101.0),
@@ -55,22 +54,3 @@ def test_yang_zhang_raises_on_short_history() -> None:
 def test_yang_zhang_rejects_window_below_two() -> None:
     with pytest.raises(ValueError):
         YangZhangEstimator(window=1, trading_days_per_year=252)
-
-
-def test_close_to_close_is_annualized_sample_stdev_of_log_returns() -> None:
-    # r1 = ln(110/100) = 0.0953102, r2 = ln(99/110) = -0.1053605, mean = -0.0050252
-    # sample variance = ((r1 - mean)^2 + (r2 - mean)^2) / 1 = 0.0201344
-    # sqrt(0.0201344) * sqrt(252) = 2.25253
-    rows = (
-        (100.0, 100.0, 100.0, 100.0),
-        (110.0, 110.0, 110.0, 110.0),
-        (99.0, 99.0, 99.0, 99.0),
-    )
-    r1, r2 = math.log(110 / 100), math.log(99 / 110)
-    mean = (r1 + r2) / 2
-    expected = math.sqrt((r1 - mean) ** 2 + (r2 - mean) ** 2) * math.sqrt(252)
-
-    estimate = CloseToCloseEstimator(window=2, trading_days_per_year=252).estimate(history(rows))
-
-    assert estimate == pytest.approx(expected)
-    assert estimate == pytest.approx(2.25253, abs=1e-4)

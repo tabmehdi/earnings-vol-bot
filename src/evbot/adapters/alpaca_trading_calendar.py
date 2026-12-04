@@ -1,10 +1,9 @@
 from datetime import date, datetime, time, timedelta
-from zoneinfo import ZoneInfo
 
 from evbot.adapters.http_client import HttpRequestError, JsonGetter
+from evbot.domain.market_time import NEW_YORK
 from evbot.ports.errors import TradingCalendarError
 
-NEW_YORK = ZoneInfo("America/New_York")
 FETCH_RADIUS_DAYS = 14  # longer than any US market closure, so a nearby session is always found
 
 

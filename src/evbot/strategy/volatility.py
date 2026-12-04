@@ -1,5 +1,4 @@
 import math
-import statistics
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Protocol
@@ -38,18 +37,3 @@ class YangZhangEstimator:
         k = 0.34 / (1.34 + (n + 1) / (n - 1))
         variance = (open_sum + k * close_sum + (1 - k) * rogers_satchell_sum) / (n - 1)
         return math.sqrt(variance) * math.sqrt(self.trading_days_per_year)
-
-
-@dataclass(frozen=True, slots=True)
-class CloseToCloseEstimator:
-    window: int
-    trading_days_per_year: int
-
-    def __post_init__(self) -> None:
-        if self.window < 2:
-            raise ValueError(f"window must be at least 2, got {self.window}")
-
-    def estimate(self, history: PriceHistory) -> float:
-        bars = history.last(self.window + 1)
-        returns = [math.log(b.close / a.close) for a, b in pairwise(bars)]
-        return statistics.stdev(returns) * math.sqrt(self.trading_days_per_year)

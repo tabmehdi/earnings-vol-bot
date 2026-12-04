@@ -67,3 +67,7 @@ def test_calendar_rejects_mixed_rights() -> None:
 def test_back_days_counts_calendar_days_between_the_legs() -> None:
     # Nov 20 to Dec 18 is 28 days.
     assert calendar().back_days == 28
+
+
+def test_a_side_s_opposite_is_the_other_side() -> None:
+    assert (Side.BUY.opposite, Side.SELL.opposite) == (Side.SELL, Side.BUY)

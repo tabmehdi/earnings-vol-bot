@@ -2,7 +2,7 @@
 # Sets up the daily paper-trading session on the Ubuntu VM: uv, dependencies, a swap file and
 # a systemd timer at [schedule].session_start New York time on weekdays. The session itself
 # skips market holidays and reads each day's open and close (early closes included).
-# It replaces the scan-only timer from scripts/install_daily_scan.sh: the session runs the scan.
+# It also removes the scan-only timer an older install may have left: the session runs the scan.
 # Run from the cloned repository as a user with sudo rights:
 #   bash scripts/install_session.sh
 set -euo pipefail

@@ -144,13 +144,9 @@ def test_parse_tickers_cleans_the_list() -> None:
 
 
 class StubScanner:
-    def __init__(self, skip: str | None = None, fail: bool = False) -> None:
-        self.skip = skip
+    def __init__(self, fail: bool = False) -> None:
         self.fail = fail
         self.kinds: list[ScanKind] = []
-
-    def skip_reason(self) -> str | None:
-        return self.skip
 
     def find_reports(self) -> ScanUniverse:
         return ScanUniverse(TODAY, NEXT, (), ())
@@ -190,63 +186,6 @@ def run_main(
     monkeypatch.setattr(main_live, "load_config", lambda: config_in(tmp_path))
     monkeypatch.setattr(main_live, "build_scanner", lambda *_: scanner)
     main_live.main(list(arguments))
-
-
-def scan_log(tmp_path: Path) -> str:
-    logs = list((tmp_path / "logs").glob("scan_*.log"))
-    assert len(logs) == 1
-    return logs[0].read_text(encoding="utf-8")
-
-
-def test_scheduled_scan_logs_start_counts_and_summary(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    scanner = StubScanner()
-
-    run_main(monkeypatch, tmp_path, scanner, "scan")
-
-    assert scanner.kinds == [ScanKind.SCHEDULED]
-    log = scan_log(tmp_path)
-    assert "scan started" in log
-    assert "Selected: 0" in log
-    assert "1 recommended" in log
-
-
-def test_scheduled_scan_that_should_not_run_exits_cleanly(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    scanner = StubScanner(skip="a scheduled scan is already recorded for 2026-11-19")
-
-    run_main(monkeypatch, tmp_path, scanner, "scan")
-
-    assert scanner.kinds == []
-    assert "already recorded" in scan_log(tmp_path)
-
-
-def test_a_second_concurrent_scan_exits_cleanly(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    scanner = StubScanner()
-    held = ScanLock(tmp_path / "locks" / f"scan_{main_live.MarketClock().now():%Y-%m-%d}.lock")
-    held.acquire()
-
-    run_main(monkeypatch, tmp_path, scanner, "scan")
-
-    assert scanner.kinds == []
-    assert "another scan is running" in scan_log(tmp_path)
-
-
-def test_a_crash_is_logged_with_its_traceback_and_exits_non_zero(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    with pytest.raises(SystemExit) as exit_info:
-        run_main(monkeypatch, tmp_path, StubScanner(fail=True), "scan")
-
-    assert exit_info.value.code == 1
-    log = scan_log(tmp_path)
-    assert "Traceback" in log
-    assert "RuntimeError: boom" in log
-    assert not list((tmp_path / "locks").glob("*.lock"))
 
 
 def test_preview_is_recorded_as_a_preview(
@@ -290,7 +229,7 @@ def test_refuses_to_start_without_keys(
     monkeypatch.delenv("ALPACA_SECRET_KEY", raising=False)
 
     with pytest.raises(SystemExit):
-        main_live.main(["scan"])
+        main_live.main(["preview"])
 
     assert "ALPACA_API_KEY" in capsys.readouterr().err
 

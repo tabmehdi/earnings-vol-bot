@@ -1,8 +1,7 @@
 import time
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
-NEW_YORK = ZoneInfo("America/New_York")
+from evbot.domain.market_time import NEW_YORK
 
 
 class MarketClock:

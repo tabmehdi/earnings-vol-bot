@@ -1,8 +1,8 @@
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
-from zoneinfo import ZoneInfo
 
 from evbot.domain.events import EarningsEvent
+from evbot.domain.market_time import NEW_YORK
 from evbot.domain.options import OptionChain, OptionQuote
 from evbot.domain.prices import PriceHistory
 from evbot.domain.signals import SignalMetrics
@@ -14,7 +14,6 @@ from evbot.strategy.volatility import VolatilityEstimator
 
 CALENDAR_DAYS_PER_YEAR = 365
 SECONDS_PER_DAY = 86_400
-MARKET_TIMEZONE = ZoneInfo("America/New_York")
 EXPIRY_TIME = time(16, 0)
 
 
@@ -24,7 +23,7 @@ class UnreliableQuotesError(ValueError):
 
 def days_to_expiry(as_of: datetime, expiry: date) -> float:
     """Calendar days, with the fraction, from as_of to the 16:00 New York close on expiry."""
-    expires_at = datetime.combine(expiry, EXPIRY_TIME, MARKET_TIMEZONE)
+    expires_at = datetime.combine(expiry, EXPIRY_TIME, NEW_YORK)
     # Convert first: subtracting two datetimes in one zone ignores daylight-saving changes.
     return (expires_at.astimezone(UTC) - as_of.astimezone(UTC)).total_seconds() / SECONDS_PER_DAY
 

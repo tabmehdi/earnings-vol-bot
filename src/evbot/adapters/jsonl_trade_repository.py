@@ -3,9 +3,9 @@ import os
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from evbot.domain.events import EarningsEvent, ReportTiming
+from evbot.domain.market_time import NEW_YORK
 from evbot.domain.options import OptionContract, OptionRight
 from evbot.domain.orders import (
     OrderIntent,
@@ -27,7 +27,6 @@ from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position, SpreadCostEstimate
 from evbot.ports.errors import RepositoryError
 
-NEW_YORK = ZoneInfo("America/New_York")
 LIQUIDITY = "liquidity"
 
 

@@ -222,7 +222,7 @@ create table if not exists calendar_prints (
     strike real not null,
     option_right option_right not null,
     traded_at timestamptz not null,
-    ordinal smallint not null,  -- 0, 1, ... for identical prints in the same second
+    ordinal smallint not null,  -- 0, 1, ... for prints that share every other key column, in file order
     size integer not null,
     front_price real not null,
     back_price real not null,

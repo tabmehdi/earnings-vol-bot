@@ -52,7 +52,7 @@ testpaths = ["tests"]
 addopts = "--strict-markers"
 markers = [
     "integration: hits real external APIs (needs keys in .env)",
-    "postgres: applies the migrations to a real Postgres (needs DATABASE_URL)",
+    "postgres: applies the migrations to a real Postgres (needs TEST_DATABASE_URL)",
 ]
 
 # Enforces the layer rules mechanically: `uv run lint-imports`.

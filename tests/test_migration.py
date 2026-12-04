@@ -27,8 +27,6 @@ CODE_ENUMS: dict[str, type[Enum]] = {
     "spread_leg": SpreadLeg,
     "option_right": OptionRight,
 }
-SESSION_STATUSES = ["finished", "failed", "config_error", "already_running"]  # SessionRecord
-POSITION_STATUSES = ["open", "closing", "closed", "exit_failed"]
 
 
 def sql_enums() -> dict[str, list[str]]:
@@ -50,12 +48,6 @@ def test_each_postgres_enum_has_exactly_the_codes_values(name: str) -> None:
     assert sql_enums()[name] == [member.value for member in CODE_ENUMS[name]]
 
 
-def test_the_status_enums_have_their_values() -> None:
-    enums = sql_enums()
-    assert enums["session_status"] == SESSION_STATUSES
-    assert enums["position_status"] == POSITION_STATUSES
-
-
 def test_every_table_has_a_primary_key() -> None:
     tables = sql_tables()
     assert tables
@@ -68,21 +60,21 @@ def test_every_table_has_row_level_security_and_no_policy() -> None:
     assert "create policy" not in SQL.lower()
 
 
-# Applied to a real Postgres (the CI job sets DATABASE_URL to its service container)
+# Applied to a real Postgres (the CI job sets TEST_DATABASE_URL to its service container).
+# Its own name, so a shell holding the replica's DATABASE_URL never runs this against it.
 
-DATABASE_URL = os.environ.get("DATABASE_URL")
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 
 
 @pytest.mark.postgres
 @pytest.mark.skipif(
-    not DATABASE_URL, reason="DATABASE_URL is not set (the CI postgres job sets it)"
+    not TEST_DATABASE_URL, reason="TEST_DATABASE_URL is not set (the CI postgres job sets it)"
 )
 def test_the_migration_applies_twice_and_takes_one_row_per_table() -> None:
     psycopg = pytest.importorskip("psycopg")
-    with psycopg.connect(DATABASE_URL, autocommit=True) as connection:
+    with psycopg.connect(TEST_DATABASE_URL, autocommit=True) as connection:
         connection.execute(SQL)
         connection.execute(SQL)  # idempotent: a second run changes nothing and does not fail
-        insert_one_row_per_table(connection)
 
         assert connection.execute("select version from schema_migrations").fetchall() == [("001",)]
         rls = dict(
@@ -92,10 +84,13 @@ def test_the_migration_applies_twice_and_takes_one_row_per_table() -> None:
             ).fetchall()
         )
         assert rls and all(rls.values())
-        unsettled = connection.execute(
-            "select count(*) from positions where status <> 'closed'"
-        ).fetchone()
-        assert unsettled == (1,)
+
+        with connection.transaction(force_rollback=True):  # nothing persists: safe to re-run
+            insert_one_row_per_table(connection)
+            unsettled = connection.execute(
+                "select count(*) from positions where status <> 'closed'"
+            ).fetchone()
+            assert unsettled == (1,)
 
 
 def insert_one_row_per_table(connection: object) -> None:

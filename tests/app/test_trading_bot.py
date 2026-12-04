@@ -973,3 +973,88 @@ def test_a_leg_fill_found_at_reconcile_needs_a_hand_and_blocks_the_symbol(
     assert blocked.exit_failed
     assert "leg order" in caplog.text and leg_id in caplog.text
     assert opens(h) == []  # no new entry on AAPL while it is unresolved
+
+
+# A crash between saving a position and saving its order's fill
+
+
+class ProcessKilled(Exception):
+    pass
+
+
+@dataclass
+class KilledAfterPositionSave(InMemoryTradeRepository):
+    """Dies the first time it is asked to save an order state with a fill: the position was
+    written just before, the order's fill record never is."""
+
+    armed: bool = True
+
+    def save_order(self, ticket: OrderTicket) -> None:
+        if self.armed and ticket.filled_quantity:
+            self.armed = False
+            raise ProcessKilled
+        super().save_order(ticket)
+
+
+def test_a_crash_after_an_entry_is_saved_is_not_adopted_twice() -> None:
+    repository = KilledAfterPositionSave()
+    h = harness(repository=repository)
+    with pytest.raises(ProcessKilled):
+        h.bot.run_session()
+    (position,) = repository.open_positions()  # written before the order's fill record
+    assert latest_status(h, BASE_ID) is OrderStatus.WORKING
+    h.clock.moment = at(THU, 15, 50)  # systemd restarts the session
+
+    h.bot.run_session()
+
+    assert list(repository.positions.values()) == [position]
+    assert latest_status(h, BASE_ID) is OrderStatus.FILLED  # settled by reconcile
+    assert len(opens(h)) == 1
+
+
+def test_a_crash_after_a_partial_exit_is_saved_does_not_close_the_rest_twice() -> None:
+    repository = KilledAfterPositionSave()
+    repository.save_position(replace(held_position(), entry=Fill(2.00, 3, at(WED, 15, 45))))
+    h = harness(events=(), repository=repository, partial_fill=1)
+    with pytest.raises(ProcessKilled):
+        h.bot.run_session()  # the 9:45 round closes 1 of 3, then the process dies
+    h.clock.moment = at(THU, 9, 50)
+
+    h.bot.run_session()
+
+    closed = list(repository.positions.values())
+    assert repository.open_positions() == ()
+    assert sum(p.entry.quantity for p in closed) == 3
+    exit_orders = [p.exit.order_id for p in closed if p.exit is not None]
+    assert len(exit_orders) == len(set(exit_orders)) == 3  # each close order applied once
+
+
+def test_reconcile_follows_a_pending_order_to_its_filled_replacement_and_adopts_it_once() -> None:
+    h = harness(events=())
+    entry_id = "AAPL-2026-11-19-open"
+    spread = held_position().spread
+    base = h.broker.submit(spread, OrderIntent.OPEN, 1, 2.0, entry_id)
+    replacement = h.broker.replace(base, 2.05, f"{entry_id}-r1")
+    h.broker.order(replacement)  # the replacement fills
+    h.repository.save_order(
+        OrderTicket(
+            f"pending:{entry_id}",
+            entry_id,
+            spread,
+            OrderIntent.OPEN,
+            1,
+            2.0,
+            OrderStatus.PENDING,
+            at(WED, 15, 45),
+            position_id=entry_id,
+        )
+    )
+
+    h.bot.run_session()
+    h.clock.moment = at(THU, 15, 50)
+    h.bot.run_session()  # a second reconcile finds nothing left to adopt
+
+    (adopted,) = h.repository.positions.values()
+    assert (adopted.position_id, adopted.entry.net_price) == (entry_id, 2.05)
+    assert latest_status(h, entry_id) is OrderStatus.CANCELLED  # replaced
+    assert latest_status(h, f"{entry_id}-r1") is OrderStatus.FILLED

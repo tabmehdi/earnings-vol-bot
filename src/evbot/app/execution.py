@@ -51,6 +51,8 @@ class ExecutionService:
     lost reply, a refusal, an order that filled first), the broker is asked what happened and
     the walk goes on from there; a pending record nothing explains is left for the session's
     reconciliation. A partial fill ends the walk: the rest is cancelled, never re-priced.
+    An order state with a fill is saved only after the positions it changes, so a crash in
+    between leaves the order unsettled and reconciliation finds the position already shows it.
 
     A close goes out as one calendar (mleg) order. If the broker refuses it, the calendar is
     closed leg by leg: first the short front is bought back (that removes the assignment
@@ -104,6 +106,7 @@ class ExecutionService:
             spread, filled, position_id=position_id, exit_at=exit_at, spread_cost=spread_cost
         )
         self.repository.save_position(position)
+        self._record_fill(outcome)
         return position
 
     def close(
@@ -134,7 +137,9 @@ class ExecutionService:
         filled = self._calendar_fill(outcome)
         if filled is None:
             return None, position
-        return self._closed(position, filled)
+        result = self._closed(position, filled)
+        self._record_fill(outcome)
+        return result
 
     # Legging out
 
@@ -162,6 +167,7 @@ class ExecutionService:
             self.repository.save_position(calendar_rest)
         back_only = position.close_front(bought)
         self.repository.save_position(back_only)
+        self._record_fill(outcome)
         logger.info(
             "%s: front bought back at %.2f; selling the back", client_order_id, bought.net_price
         )
@@ -195,8 +201,11 @@ class ExecutionService:
             sold.filled_at,
             front=bought.front,
             back=sold.back,
+            order_id=sold.order_id,
         )
-        return self._closed(position, exit_fill)
+        result = self._closed(position, exit_fill)
+        self._record_fill(outcome)
+        return result
 
     # Fills found by reconciliation
 
@@ -206,7 +215,7 @@ class ExecutionService:
         splits its position. Returns the position made or closed, or None when nothing applies
         (a position already shows the open, or the close's position is not open any more)."""
         fill = self._calendar_fill(_Outcome(ticket, None))
-        if fill is None or ticket.leg is not None:
+        if fill is None or ticket.leg is not None or self.shows(ticket):
             return None
         position_id = ticket.position_id
         open_now = self.repository.open_positions()
@@ -224,6 +233,14 @@ class ExecutionService:
             return None
         closed, _ = self._closed(held[0], fill)
         return closed
+
+    def shows(self, ticket: OrderTicket) -> bool:
+        """True when a stored position, open or closed, already holds this order's fill."""
+        return any(
+            fill is not None and fill.order_id == ticket.order_id
+            for position in self.repository.all_positions()
+            for fill in (position.entry, position.exit, position.front_closed)
+        )
 
     def _closed(
         self, position: Position, exit_fill: Fill
@@ -369,7 +386,7 @@ class ExecutionService:
                 except BrokerError as error:
                     ticket = self._recover(pending, client_order_id, spread, deadline, error)
             ticket = replace(ticket, priced_from=pricing, position_id=position_id)
-            self.repository.save_order(ticket)
+            self._record(ticket)
             if ticket.status is OrderStatus.REJECTED:
                 earlier = self._earlier_fill(replaced)
                 if earlier is not None:
@@ -512,8 +529,18 @@ class ExecutionService:
             position_id=ticket.position_id,
         )
         if _state(current) != _state(ticket):
-            self.repository.save_order(current)
+            self._record(current)
         return current
+
+    def _record(self, ticket: OrderTicket) -> None:
+        """Saves an order state, except one with a fill: that waits for _record_fill, after the
+        positions it changes are saved."""
+        if not ticket.filled_quantity:
+            self.repository.save_order(ticket)
+
+    def _record_fill(self, outcome: _Outcome) -> None:
+        if outcome.ticket is not None and outcome.ticket.filled_quantity:
+            self.repository.save_order(outcome.ticket)
 
     def _pause(self, deadline: datetime) -> None:
         remaining = (deadline - self.clock.now()).total_seconds()
@@ -544,6 +571,7 @@ class ExecutionService:
             ticket.broker_filled_at or self.clock.now(),
             front=front,
             back=back,
+            order_id=ticket.order_id,
         )
 
     def _leg_fill(self, outcome: _Outcome, contract: OptionContract) -> Fill | None:
@@ -561,6 +589,7 @@ class ExecutionService:
             ticket.broker_filled_at or self.clock.now(),
             front=market if is_front else None,
             back=None if is_front else market,
+            order_id=ticket.order_id,
         )
 
 

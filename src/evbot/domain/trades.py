@@ -20,6 +20,7 @@ class Fill:
     filled_at: datetime
     front: LegPrices | None = None
     back: LegPrices | None = None
+    order_id: str = ""  # the broker order that filled, so a fill is never applied twice
 
     def __post_init__(self) -> None:
         if self.quantity <= 0:

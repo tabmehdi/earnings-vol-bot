@@ -91,16 +91,18 @@ class JsonlTradeRepository:
         except OSError as error:
             raise RepositoryError(f"cannot write {path}: {error!r}") from error
 
-    def open_positions(self) -> tuple[Position, ...]:
+    def all_positions(self) -> tuple[Position, ...]:
         folder = self._trades / "positions"
         try:
-            stored = [
+            return tuple(
                 _position(json.loads(path.read_text(encoding="utf-8")))
                 for path in sorted(folder.glob("*.json"))
-            ]
+            )
         except (OSError, KeyError, TypeError, ValueError) as error:
             raise RepositoryError(f"cannot read positions: {error!r}") from error
-        return tuple(p for p in stored if p.is_open)
+
+    def open_positions(self) -> tuple[Position, ...]:
+        return tuple(p for p in self.all_positions() if p.is_open)
 
     def save_scan(self, scan: ScanRecord) -> None:
         started = scan.started_at.astimezone(NEW_YORK)
@@ -378,6 +380,7 @@ def _fill_fields(fill: Fill | None) -> dict[str, Any] | None:
         "filled_at": fill.filled_at.isoformat(),
         "front": _leg_fields(fill.front),
         "back": _leg_fields(fill.back),
+        "order_id": fill.order_id,
     }
 
 
@@ -390,6 +393,7 @@ def _fill(fields: dict[str, Any] | None) -> Fill | None:
         datetime.fromisoformat(fields["filled_at"]),
         _leg_prices(fields["front"]),
         _leg_prices(fields["back"]),
+        fields.get("order_id", ""),  # absent before fills carried their order
     )
 
 

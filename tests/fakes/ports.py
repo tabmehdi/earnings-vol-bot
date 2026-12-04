@@ -163,8 +163,11 @@ class InMemoryTradeRepository:
     def save_position(self, position: Position) -> None:
         self.positions[position.position_id] = position
 
+    def all_positions(self) -> tuple[Position, ...]:
+        return tuple(p for _, p in sorted(self.positions.items()))
+
     def open_positions(self) -> tuple[Position, ...]:
-        return tuple(p for _, p in sorted(self.positions.items()) if p.is_open)
+        return tuple(p for p in self.all_positions() if p.is_open)
 
     def save_scan(self, scan: ScanRecord) -> None:
         self.scans.append(scan)

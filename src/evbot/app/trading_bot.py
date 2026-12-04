@@ -443,13 +443,16 @@ class TradingBot:
             logger.warning(
                 "cancelled %s (%s), left working by an earlier session", cid, current.order_id
             )
-        self.repository.save_order(replace(current, priced_from=ticket.priced_from))
         if current.filled_quantity:
-            self._adopt(current)
+            self._adopt(current)  # first: the fill record is saved after the positions
+        self.repository.save_order(replace(current, priced_from=ticket.priced_from))
         return None
 
     def _adopt(self, ticket: OrderTicket) -> None:
         cid = ticket.client_order_id
+        if self.execution.shows(ticket):
+            logger.info("%s: its fill is already in the positions; nothing to adopt", cid)
+            return
         if ticket.leg is not None:
             # A legged exit's fill: which part is long back only is not known any more.
             marked = [

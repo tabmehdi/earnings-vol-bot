@@ -235,3 +235,14 @@ def test_order_days_are_the_days_with_an_order_log(tmp_path: Path) -> None:
 
     assert repo.order_days() == (date(2026, 11, 19), date(2026, 11, 25))
     assert repository(tmp_path / "empty").order_days() == ()
+
+
+def test_a_fill_keeps_its_order_id_and_closed_positions_are_listed(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    opened = replace(POSITION, entry=replace(FILL, order_id="o-7"))
+    closed = opened.close(Fill(2.40, 3, CLOSED, order_id="o-9"))
+
+    repo.save_position(closed)
+
+    assert repo.all_positions() == (closed,)
+    assert repo.open_positions() == ()

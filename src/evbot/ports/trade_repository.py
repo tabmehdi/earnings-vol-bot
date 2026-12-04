@@ -29,6 +29,10 @@ class TradeRepository(Protocol):
         """Stores the position's current state, replacing any earlier one with its id."""
         ...
 
+    def all_positions(self) -> tuple[Position, ...]:
+        """Every stored position, open or closed."""
+        ...
+
     def open_positions(self) -> tuple[Position, ...]:
         """Positions with no exit fill yet, including those marked exit_failed."""
         ...

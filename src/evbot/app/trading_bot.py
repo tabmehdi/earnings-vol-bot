@@ -25,7 +25,7 @@ from evbot.strategy.risk import RiskManager
 from evbot.strategy.sizing import FixedRiskSizer
 
 EXIT_WALK = timedelta(minutes=5)  # time given to one exit attempt's price walk
-FINAL_WALK = timedelta(minutes=2)  # the single natural-price attempt at the deadline
+FINAL_WALK = timedelta(minutes=2)  # one natural-price attempt (a bad quote can hold it)
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +38,12 @@ class SessionSettings:
     entry_cutoff_minutes_before_close: int
     recheck_count: int
     recheck_gap_seconds: float
-    exit_retry_minutes: int
     exit_deadline_time: time  # New York, on the front leg's expiry day
     exit_deadline_minutes_before_close: int  # earlier still on an early-close day
+    max_exit_walks: int  # from this walk on, an exit prices at the natural of a good quote
+    exit_natural_at: time  # New York: ...and from this time, whichever comes first
+    exit_hard_stop: time  # New York: from here, the natural whatever the quote
+    hard_stop_gap_seconds: float  # hard-stop walks start at least this far apart
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,19 +101,30 @@ class TradingBot:
     # Exits
 
     def _exit_due_positions(self, until: datetime, cutoff: datetime) -> None:
+        """Walk after walk until every due position is out: the next round starts when the last
+        one ends, never sooner than one walk step after it started (a broker failing at once
+        must not spin), and hard-stop rounds at least hard_stop_gap_seconds apart. Walks are
+        counted per position for this session only; a restart counts again from one."""
+        walks: dict[str, int] = {}
+        hard_stop = self._today_at(self.settings.exit_hard_stop)
         while True:
             due = self._due_positions()
             if not due:
                 return
             round_started = self.clock.now()
             for position in due:
-                self._exit(position, cutoff)
+                walks[position.position_id] = walks.get(position.position_id, 0) + 1
+                self._exit(position, cutoff, walks[position.position_id])
             remaining = self._due_positions()
             if not remaining:
                 return
             now = self.clock.now()
-            # Rounds start every retry interval, however long the previous round's walks took.
-            wake = round_started + timedelta(minutes=self.settings.exit_retry_minutes)
+            gap = (
+                self.settings.hard_stop_gap_seconds
+                if round_started >= hard_stop
+                else self.execution.pricing.step_seconds
+            )
+            wake = round_started + timedelta(seconds=gap)
             upcoming = [d for d in map(self._exit_deadline, remaining) if d > now]
             if upcoming:
                 wake = min(wake, min(upcoming))
@@ -126,8 +140,11 @@ class TradingBot:
             if not p.exit_failed and p.exit_at is not None and p.exit_at <= now
         ]
 
-    def _exit(self, position: Position, cutoff: datetime) -> None:
-        """cutoff is close - 5 today: no exit order is sent, or walked, after it."""
+    def _exit(self, position: Position, cutoff: datetime, walk: int) -> None:
+        """One exit walk, the walk-th for this position today. It steps from the mid, prices at
+        the natural of a good quote from max_exit_walks or exit_natural_at, and at the natural
+        of any quote from the hard stop or the expiry-day deadline. cutoff is close - 5 today:
+        no exit order is sent, or walked, after it."""
         now = self.clock.now()
         if now >= cutoff:
             logger.warning(
@@ -136,14 +153,27 @@ class TradingBot:
                 cutoff,
             )
             return
+        s = self.settings
         deadline = self._exit_deadline(position)
+        natural_at, hard_stop = self._today_at(s.exit_natural_at), self._today_at(s.exit_hard_stop)
         final = now >= deadline
-        walk = now + FINAL_WALK if final else min(now + EXIT_WALK, deadline)
-        walk_deadline = min(walk, cutoff)
-        client_order_id = f"{position.position_id}-close-{now:%Y%m%dT%H%M}"
+        hard = final or now >= hard_stop
+        at_natural = hard or walk >= s.max_exit_walks or now >= natural_at
+        length = FINAL_WALK if at_natural else EXIT_WALK
+        # A walk never runs past the next change of pricing mode, so the hard stop is on time.
+        boundaries = [moment for moment in (natural_at, hard_stop, deadline) if moment > now]
+        walk_deadline = min(now + length, cutoff, *boundaries)
+        if hard and not final:
+            logger.warning(
+                "%s: past the hard stop %s; closing at the natural whatever the quote, "
+                "check by hand",
+                position.position_id,
+                s.exit_hard_stop.strftime("%H:%M"),
+            )
+        client_order_id = f"{position.position_id}-close-{now:%Y%m%dT%H%M%S}"
         try:
             closed, remaining = self.execution.close(
-                position, client_order_id, walk_deadline, at_natural=final
+                position, client_order_id, walk_deadline, at_natural, check_quotes=not hard
             )
         except PortError as error:
             logger.error("%s: exit attempt failed: %s", position.position_id, error)
@@ -155,6 +185,11 @@ class TradingBot:
                 closed.entry.quantity,
                 closed.exit.net_price,
             )
+        elif hard and not final:
+            logger.warning(
+                "%s: still open after a hard-stop walk at the natural; check by hand",
+                position.position_id,
+            )
         # Only after the last attempt at natural. The part left may be long back only now,
         # with a later deadline of its own.
         if remaining is not None and final and now >= self._exit_deadline(remaining):
@@ -165,6 +200,10 @@ class TradingBot:
                 remaining.entry.quantity,
                 deadline,
             )
+
+    def _today_at(self, moment: time) -> datetime:
+        today = self.clock.now().astimezone(NEW_YORK).date()
+        return datetime.combine(today, moment, NEW_YORK)
 
     def _exit_deadline(self, position: Position) -> datetime:
         """The last attempt is due on the short front's expiry day (assignment risk). With the

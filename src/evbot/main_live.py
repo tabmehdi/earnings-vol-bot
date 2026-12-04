@@ -58,7 +58,7 @@ from evbot.strategy.filters import (
 )
 from evbot.strategy.implied_vol import ImpliedVolSolver
 from evbot.strategy.metrics import MetricsCalculator
-from evbot.strategy.pricing import MidWalkPolicy
+from evbot.strategy.pricing import ExitQuoteCheck, MidWalkPolicy
 from evbot.strategy.rates import ConstantRate
 from evbot.strategy.risk import RiskManager
 from evbot.strategy.selection import SpreadSelector
@@ -238,6 +238,8 @@ def build_trading_bot(
         execution_config.order_lookup_attempts,
         execution_config.order_lookup_gap_seconds,
         snapshots,
+        ExitQuoteCheck(execution_config.bad_quote_ratio, execution_config.quote_jump),
+        execution_config.bad_quote_wait_seconds,
     )
     return TradingBot(
         clock,
@@ -270,9 +272,12 @@ def session_settings(config: StrategyConfig) -> SessionSettings:
         entry_cutoff_minutes_before_close=schedule.entry_cutoff_minutes_before_close,
         recheck_count=schedule.recheck_count,
         recheck_gap_seconds=schedule.recheck_gap_seconds,
-        exit_retry_minutes=schedule.exit_retry_minutes,
         exit_deadline_time=time.fromisoformat(schedule.exit_deadline_time),
         exit_deadline_minutes_before_close=schedule.exit_deadline_minutes_before_close,
+        max_exit_walks=schedule.max_exit_walks,
+        exit_natural_at=time.fromisoformat(schedule.exit_natural_at),
+        exit_hard_stop=time.fromisoformat(schedule.exit_hard_stop),
+        hard_stop_gap_seconds=schedule.hard_stop_gap_seconds,
     )
 
 

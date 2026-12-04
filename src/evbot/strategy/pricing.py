@@ -1,4 +1,5 @@
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -90,6 +91,45 @@ class MidWalkPolicy:
         if side is Side.BUY:
             return max(_ceil_cents(quote.ask), MIN_PRICE)
         return max(_floor_cents(quote.bid), MIN_PRICE)
+
+
+@dataclass(frozen=True, slots=True)
+class ExitQuoteCheck:
+    """Whether a close's quote is fit to price from. Indicative quotes sometimes show a natural
+    far below the mid (DOCU, Dec 4: 0.01 at a mid of about 0.67); a walk toward it gives the
+    exit away. Only the sides an exit trades matter: a worthless short front quoted 0.00 x
+    0.05 is a normal market, since the exit buys it at the ask."""
+
+    bad_quote_ratio: float  # a natural below this share of the mid is not believed
+    quote_jump: float  # nor a mid this far, as a share, from the walk's previous quote
+
+    def problem(
+        self,
+        natural: float,
+        mid: float,
+        previous_mid: float | None,
+        sold: Sequence[OptionQuote],
+        bought: Sequence[OptionQuote],
+    ) -> str | None:
+        """Why this quote is bad, or None when it is good."""
+        for quote in sold:
+            if quote.bid <= 0:
+                return f"no bid on {_named(quote)}, which the exit sells"
+        for quote in bought:
+            if quote.ask <= 0:
+                return f"no ask on {_named(quote)}, which the exit buys"
+        if mid <= 0:
+            return f"mid {mid:.2f} is not a credit"
+        if natural < self.bad_quote_ratio * mid:
+            return f"natural {natural:.2f} is under {self.bad_quote_ratio:.0%} of the mid {mid:.2f}"
+        if previous_mid and abs(mid - previous_mid) > self.quote_jump * abs(previous_mid):
+            return f"mid jumped from {previous_mid:.2f} to {mid:.2f}"
+        return None
+
+
+def _named(quote: OptionQuote) -> str:
+    contract = quote.contract
+    return f"{contract.expiry.isoformat()} {contract.strike:g} {contract.right.value}"
 
 
 def _floor_cents(price: float) -> float:

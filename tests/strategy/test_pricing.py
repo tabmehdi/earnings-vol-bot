@@ -5,7 +5,7 @@ import pytest
 from evbot.domain.options import OptionContract, OptionQuote, OptionRight
 from evbot.domain.orders import OrderIntent
 from evbot.domain.spreads import Side
-from evbot.strategy.pricing import MidWalkPolicy
+from evbot.strategy.pricing import ExitQuoteCheck, MidWalkPolicy
 
 POLICY = MidWalkPolicy(steps=5, step_seconds=20, entry_cap_fraction=0.5)
 
@@ -101,3 +101,88 @@ def test_a_leg_sale_is_never_below_one_cent() -> None:
 def test_leg_attempts_outside_the_walk_are_an_error() -> None:
     with pytest.raises(ValueError):
         POLICY.leg_limit(Side.BUY, POLICY.steps, FRONT)
+
+
+# Exit quotes: is a close's quote fit to price from?
+
+CHECK = ExitQuoteCheck(bad_quote_ratio=0.10, quote_jump=0.30)
+FRONT_DAY, BACK_DAY = date(2026, 12, 4), date(2027, 1, 15)
+
+
+def test_dec04_docu_like_quote_is_bad() -> None:
+    # Synthetic, from the Dec 4 DOCU exit: front 1.00/1.60, back 1.61/2.33.
+    # mid = 1.97 - 1.30 = 0.67; natural = 1.61 - 1.60 = 0.01, under 10% of 0.67 (0.067).
+    front, back = quote(FRONT_DAY, 1.00, 1.60), quote(BACK_DAY, 1.61, 2.33)
+
+    problem = CHECK.problem(
+        natural=0.01, mid=0.67, previous_mid=None, sold=(back,), bought=(front,)
+    )
+
+    assert problem is not None and "natural" in problem
+
+
+def test_dec02_box_like_wide_quote_is_good() -> None:
+    # Synthetic, from the Dec 2 BOX exit: front 1.00/1.50, back 1.62/2.25: width 0.50 + 0.63 =
+    # 1.13; mid = 1.935 - 1.25 = 0.685; natural = 1.62 - 1.50 = 0.12, 17.5% of the mid.
+    front, back = quote(FRONT_DAY, 1.00, 1.50), quote(BACK_DAY, 1.62, 2.25)
+
+    assert (
+        CHECK.problem(natural=0.12, mid=0.685, previous_mid=None, sold=(back,), bought=(front,))
+        is None
+    )
+
+
+def test_a_worthless_short_front_does_not_block_an_exit() -> None:
+    # Front 0.00/0.05, back 1.00/1.20: mid = 1.10 - 0.025 = 1.075, natural = 1.00 - 0.05 = 0.95.
+    front, back = quote(FRONT_DAY, 0.00, 0.05), quote(BACK_DAY, 1.00, 1.20)
+
+    assert (
+        CHECK.problem(natural=0.95, mid=1.075, previous_mid=None, sold=(back,), bought=(front,))
+        is None
+    )
+
+
+def test_no_bid_on_the_leg_sold_is_bad() -> None:
+    front, back = quote(FRONT_DAY, 0.10, 0.20), quote(BACK_DAY, 0.00, 1.20)
+
+    problem = CHECK.problem(
+        natural=0.01, mid=0.45, previous_mid=None, sold=(back,), bought=(front,)
+    )
+
+    assert problem is not None and "bid" in problem
+
+
+def test_no_ask_on_the_leg_bought_is_bad() -> None:
+    front = quote(FRONT_DAY, 0.00, 0.00)
+
+    problem = CHECK.problem(natural=0.01, mid=0.0, previous_mid=None, sold=(), bought=(front,))
+
+    assert problem is not None and "ask" in problem
+
+
+def test_a_mid_at_or_below_zero_is_bad() -> None:
+    # A calendar's back is worth more than its front; a mid of zero or less is a broken quote.
+    front, back = quote(FRONT_DAY, 1.00, 1.20), quote(BACK_DAY, 1.00, 1.20)
+
+    assert CHECK.problem(natural=0.01, mid=0.0, previous_mid=None, sold=(back,), bought=(front,))
+
+
+def test_a_mid_that_jumps_more_than_30_percent_from_the_previous_quote_is_bad() -> None:
+    front, back = quote(FRONT_DAY, 1.00, 1.20), quote(BACK_DAY, 2.40, 2.60)
+    # mid = 2.50 - 1.10 = 1.40, natural = 2.40 - 1.20 = 1.20; previous mid 1.00: +40%.
+
+    problem = CHECK.problem(
+        natural=1.20, mid=1.40, previous_mid=1.00, sold=(back,), bought=(front,)
+    )
+
+    assert problem is not None and "jump" in problem
+
+
+def test_a_mid_that_moves_less_than_30_percent_is_good() -> None:
+    front, back = quote(FRONT_DAY, 1.00, 1.20), quote(BACK_DAY, 2.30, 2.50)
+    # mid = 2.40 - 1.10 = 1.30, natural = 2.30 - 1.20 = 1.10; previous mid 1.05: +23.8%.
+
+    assert (
+        CHECK.problem(natural=1.10, mid=1.30, previous_mid=1.05, sold=(back,), bought=(front,))
+        is None
+    )

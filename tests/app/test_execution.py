@@ -12,8 +12,8 @@ from evbot.domain.options import OptionContract, OptionQuote, OptionRight
 from evbot.domain.orders import OrderIntent, OrderPricing, OrderStatus, OrderTicket, SpreadLeg
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position
-from evbot.ports.errors import BrokerError
-from evbot.strategy.pricing import MidWalkPolicy
+from evbot.ports.errors import BrokerError, MarketDataError
+from evbot.strategy.pricing import ExitQuoteCheck, MidWalkPolicy
 from tests.fakes.broker import FakeBroker
 from tests.fakes.ports import AdvancingClock, FakeMarketData, InMemoryTradeRepository
 
@@ -26,6 +26,8 @@ SPREAD = CalendarSpread(Leg(FRONT, Side.SELL), Leg(BACK, Side.BUY))
 POLICY = MidWalkPolicy(steps=5, step_seconds=20, entry_cap_fraction=0.5)
 DRIFT = 0.05  # warn when the mid moves more than 5% from attempt 0's
 LOOKUPS, LOOKUP_GAP = 5, 2.5  # after a failed call: five lookups over about 10 s
+EXIT_QUOTES = ExitQuoteCheck(bad_quote_ratio=0.10, quote_jump=0.30)
+BAD_QUOTE_WAIT = 5.0  # seconds before a close re-quotes after a bad quote
 # Front 1.00/1.20, back 3.00/3.40: open walk 2.10 2.13 2.17 2.21 2.25; close walk
 # 2.10 2.03 1.95 1.88 1.80; natural credit 1.80.
 QUOTES = {
@@ -59,6 +61,8 @@ def service(
             LOOKUPS,
             LOOKUP_GAP,
             snapshots_for(clock),
+            EXIT_QUOTES,
+            BAD_QUOTE_WAIT,
         ),
         broker,
         repository,
@@ -183,10 +187,14 @@ OPENED = Position(SPREAD, Fill(2.10, 3, START), position_id=CID, exit_at=EXIT_AT
 
 
 def close_trade(
-    execution: ExecutionService, at_natural: bool = False
+    execution: ExecutionService, at_natural: bool = False, check_quotes: bool = True
 ) -> tuple[Position | None, Position | None]:
     return execution.close(
-        OPENED, f"{CID}-close-1", deadline=START + timedelta(minutes=10), at_natural=at_natural
+        OPENED,
+        f"{CID}-close-1",
+        deadline=START + timedelta(minutes=10),
+        at_natural=at_natural,
+        check_quotes=check_quotes,
     )
 
 
@@ -372,10 +380,10 @@ def test_legs_at_natural_buy_at_the_ask_and_sell_at_the_bid() -> None:
 
 @dataclass
 class QuoteSequence:
-    """Serves one set of leg quotes per fetch, repeating the last one; a fetch number in
-    crash_on raises Crash, like the process dying mid-walk."""
+    """Serves one set of leg quotes per fetch, repeating the last one (None: the fetch fails);
+    a fetch number in crash_on raises Crash, like the process dying mid-walk."""
 
-    sets: list[dict[OptionContract, OptionQuote]]
+    sets: list[dict[OptionContract, OptionQuote] | None]
     crash_on: int | None = None
     fetches: int = 0
 
@@ -384,6 +392,8 @@ class QuoteSequence:
         if self.fetches == self.crash_on:
             raise Crash
         found = self.sets[min(self.fetches, len(self.sets)) - 1]
+        if found is None:
+            raise MarketDataError("no quote")
         return {c: found[c] for c in contracts}
 
     def get_chain(self, symbol: str) -> Any:
@@ -421,6 +431,8 @@ def sequenced(
             LOOKUPS,
             LOOKUP_GAP,
             snapshots_for(clock),
+            EXIT_QUOTES,
+            BAD_QUOTE_WAIT,
         ),
         broker,
         repository,
@@ -456,6 +468,100 @@ def test_a_closing_walk_never_raises_its_limit_when_the_quotes_jump() -> None:
     assert [price for _, price in broker.replaced] == [2.03, 1.88, 1.80]
 
 
+# Bad quotes on an exit: hold, never step toward a bogus natural.
+# Synthetic quotes named after the trades they mimic (not the recorded ones).
+
+
+def legs(
+    front: tuple[float, float], back: tuple[float, float]
+) -> dict[OptionContract, OptionQuote]:
+    return {
+        FRONT: OptionQuote(FRONT, *front, None, 0, 0, quoted_at=START),
+        BACK: OptionQuote(BACK, *back, None, 0, 0, quoted_at=START),
+    }
+
+
+# Dec 4 DOCU-like: mid 1.97 - 1.30 = 0.67 both times; the bad one's natural is 1.61 - 1.60 =
+# 0.01, the good one's 1.80 - 1.40 = 0.40. The good walk: 0.67 0.61 0.54 0.47 0.40.
+DEC04_DOCU_LIKE_BAD = legs((1.00, 1.60), (1.61, 2.33))
+DEC04_DOCU_LIKE_GOOD = legs((1.20, 1.40), (1.80, 2.14))
+# Dec 2 BOX-like: width 0.50 + 0.63 = 1.13, mid 1.935 - 1.25 = 0.685, natural 1.62 - 1.50 =
+# 0.12 (17.5% of the mid). The walk: 0.69 0.55 0.41 0.27 0.12.
+DEC02_BOX_LIKE = legs((1.00, 1.50), (1.62, 2.25))
+
+
+def sent_limits(broker: FakeBroker) -> list[float]:
+    return [t.limit_price for t in broker.submitted] + [price for _, price in broker.replaced]
+
+
+def test_dec04_docu_like_exit_never_steps_toward_the_bogus_natural() -> None:
+    bad, good = DEC04_DOCU_LIKE_BAD, DEC04_DOCU_LIKE_GOOD
+    execution, broker, _ = sequenced(
+        QuoteSequence([bad, good, good, bad, good, good, good]), fill_on_check=None
+    )
+
+    close_trade(execution)
+
+    # The bad quotes are skipped, not stepped on: the walk is the good quotes' walk, in full.
+    assert sent_limits(broker) == [0.67, 0.61, 0.54, 0.47, 0.40]
+    assert execution.clock.waited.count(BAD_QUOTE_WAIT) == 2  # type: ignore[attr-defined]
+
+
+def test_an_exit_on_bad_quotes_only_sends_nothing() -> None:
+    execution, broker, _ = sequenced(QuoteSequence([DEC04_DOCU_LIKE_BAD]), fill_on_check=None)
+
+    closed, remaining = close_trade(execution)
+
+    assert broker.submitted == []
+    assert (closed, remaining) == (None, OPENED)
+
+
+def test_dec02_box_like_wide_quote_walks_as_usual() -> None:
+    execution, broker, _ = sequenced(QuoteSequence([DEC02_BOX_LIKE]), fill_on_check=None)
+
+    close_trade(execution)
+
+    assert sent_limits(broker) == [0.69, 0.55, 0.41, 0.27, 0.12]
+
+
+def test_a_natural_exit_waits_for_a_good_quote() -> None:
+    execution, broker, _ = sequenced(
+        QuoteSequence([DEC04_DOCU_LIKE_BAD, DEC04_DOCU_LIKE_GOOD]), fill_on_check=None
+    )
+
+    close_trade(execution, at_natural=True)
+
+    assert sent_limits(broker) == [0.40]
+
+
+def test_without_the_quote_check_the_natural_goes_out_on_a_bad_quote() -> None:
+    execution, broker, _ = sequenced(QuoteSequence([DEC04_DOCU_LIKE_BAD]), fill_on_check=None)
+
+    close_trade(execution, at_natural=True, check_quotes=False)
+
+    assert sent_limits(broker) == [0.01]
+
+
+def test_a_failed_quote_fetch_on_an_exit_holds_instead_of_using_up_a_step() -> None:
+    good = DEC04_DOCU_LIKE_GOOD
+    execution, broker, _ = sequenced(
+        QuoteSequence([good, None, good, good, good, good]), fill_on_check=None
+    )
+
+    close_trade(execution)
+
+    assert sent_limits(broker) == [0.67, 0.61, 0.54, 0.47, 0.40]
+
+
+def test_entries_are_not_quote_checked() -> None:
+    # The DOCU-like quote opens at its mid 0.67 on the first fetch: entries are unchanged.
+    execution, broker, _ = sequenced(QuoteSequence([DEC04_DOCU_LIKE_BAD]), fill_on_check=1)
+
+    open_trade(execution)
+
+    assert sent_limits(broker) == [0.67]
+
+
 def test_replacements_get_numbered_client_order_ids() -> None:
     execution, broker, _ = service(fill_on_check=None)
 
@@ -480,6 +586,8 @@ def test_a_restart_after_a_crash_mid_walk_resumes_the_live_order() -> None:
             LOOKUPS,
             LOOKUP_GAP,
             snapshots_for(clock),
+            EXIT_QUOTES,
+            BAD_QUOTE_WAIT,
         ).open(SPREAD, 3, CID, START + timedelta(minutes=10), EXIT_AT)
     restarted = ExecutionService(
         broker,
@@ -491,6 +599,8 @@ def test_a_restart_after_a_crash_mid_walk_resumes_the_live_order() -> None:
         LOOKUPS,
         LOOKUP_GAP,
         snapshots_for(clock),
+        EXIT_QUOTES,
+        BAD_QUOTE_WAIT,
     )
 
     restarted.open(SPREAD, 3, CID, START + timedelta(minutes=10), EXIT_AT)
@@ -843,7 +953,17 @@ def with_snapshots(
     market = FakeMarketData({}, {}, leg_quotes=dict(QUOTES))
     snapshots = MarketSnapshots(source(clock) if callable(source) else source, clock, 6.0)
     execution = ExecutionService(
-        broker, market, POLICY, repository, clock, DRIFT, LOOKUPS, LOOKUP_GAP, snapshots
+        broker,
+        market,
+        POLICY,
+        repository,
+        clock,
+        DRIFT,
+        LOOKUPS,
+        LOOKUP_GAP,
+        snapshots,
+        EXIT_QUOTES,
+        BAD_QUOTE_WAIT,
     )
     return execution, broker, repository, clock
 

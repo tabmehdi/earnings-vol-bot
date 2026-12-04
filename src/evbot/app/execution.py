@@ -22,7 +22,7 @@ from evbot.ports.clock import Clock
 from evbot.ports.errors import BrokerError, PortError
 from evbot.ports.market_data import MarketDataProvider
 from evbot.ports.trade_repository import TradeRepository
-from evbot.strategy.pricing import PricingPolicy
+from evbot.strategy.pricing import ExitQuoteCheck, PricingPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +62,12 @@ class ExecutionService:
     past a deadline. A legged exit's front buy-back takes none, so the back sale goes out at
     once; that sale's own send snapshot records both legs a moment later.
 
+    A close checks every quote before pricing from it (ExitQuoteCheck): on a bad one it neither
+    steps nor sends, keeps the live order at its limit and re-quotes after
+    bad_quote_wait_seconds; a failed fetch is treated the same. The walk's schedule comes from
+    its first good quote. check_quotes=False (the hard stop, the expiry-day last attempt)
+    prices from whatever the market shows. Entries are never checked.
+
     A close goes out as one calendar (mleg) order. If the broker refuses it, the calendar is
     closed leg by leg: first the short front is bought back (that removes the assignment
     risk), then the long back is sold, each with its own walk. A position whose front is
@@ -78,6 +84,8 @@ class ExecutionService:
     lookup_attempts: int
     lookup_gap_seconds: float
     snapshots: MarketSnapshots
+    exit_quotes: ExitQuoteCheck
+    bad_quote_wait_seconds: float
 
     def open(
         self,
@@ -125,7 +133,12 @@ class ExecutionService:
         return position
 
     def close(
-        self, position: Position, client_order_id: str, deadline: datetime, at_natural: bool
+        self,
+        position: Position,
+        client_order_id: str,
+        deadline: datetime,
+        at_natural: bool,
+        check_quotes: bool = True,
     ) -> tuple[Position | None, Position | None]:
         """(the part closed, the part still open); either may be None.
 
@@ -133,7 +146,7 @@ class ExecutionService:
         returned is the calendar part, because its short front still carries the risk.
         """
         if position.long_back_only:
-            return self._sell_back(position, client_order_id, deadline, at_natural)
+            return self._sell_back(position, client_order_id, deadline, at_natural, check_quotes)
         quantity = position.entry.quantity
         outcome = self._work(
             position.spread,
@@ -143,12 +156,13 @@ class ExecutionService:
             deadline,
             at_natural,
             position_id=position.position_id,
+            check_quotes=check_quotes,
         )
         if outcome.ticket is not None and outcome.ticket.status is OrderStatus.REJECTED:
             logger.warning(
                 "%s: the calendar close was refused; closing leg by leg", client_order_id
             )
-            return self._leg_out(position, client_order_id, deadline, at_natural)
+            return self._leg_out(position, client_order_id, deadline, at_natural, check_quotes)
         filled = self._calendar_fill(outcome)
         if filled is None:
             return None, position
@@ -159,7 +173,12 @@ class ExecutionService:
     # Legging out
 
     def _leg_out(
-        self, position: Position, client_order_id: str, deadline: datetime, at_natural: bool
+        self,
+        position: Position,
+        client_order_id: str,
+        deadline: datetime,
+        at_natural: bool,
+        check_quotes: bool,
     ) -> tuple[Position | None, Position | None]:
         quantity = position.entry.quantity
         outcome = self._work(
@@ -172,6 +191,7 @@ class ExecutionService:
             SpreadLeg.FRONT,
             position_id=position.position_id,
             fill_snapshot=False,  # the back sale goes out right away
+            check_quotes=check_quotes,
         )
         bought = self._leg_fill(outcome, position.spread.front.contract)
         if bought is None:
@@ -187,11 +207,18 @@ class ExecutionService:
         logger.info(
             "%s: front bought back at %.2f; selling the back", client_order_id, bought.net_price
         )
-        closed, back_rest = self._sell_back(back_only, client_order_id, deadline, at_natural)
+        closed, back_rest = self._sell_back(
+            back_only, client_order_id, deadline, at_natural, check_quotes
+        )
         return closed, calendar_rest or back_rest
 
     def _sell_back(
-        self, position: Position, client_order_id: str, deadline: datetime, at_natural: bool
+        self,
+        position: Position,
+        client_order_id: str,
+        deadline: datetime,
+        at_natural: bool,
+        check_quotes: bool,
     ) -> tuple[Position | None, Position | None]:
         bought = position.front_closed
         assert bought is not None
@@ -205,6 +232,7 @@ class ExecutionService:
             at_natural,
             SpreadLeg.BACK,
             position_id=position.position_id,
+            check_quotes=check_quotes,
         )
         sold = self._leg_fill(outcome, position.spread.back.contract)
         if sold is None:
@@ -288,6 +316,7 @@ class ExecutionService:
         ceiling: float | None = None,
         position_id: str = "",
         fill_snapshot: bool = True,
+        check_quotes: bool = False,
     ) -> _Outcome:
         ticket = self.broker.find_order(client_order_id, spread)
         if ticket is not None:
@@ -315,20 +344,41 @@ class ExecutionService:
         attempts: list[int | None] = (
             [None] if at_natural else list(range(first_attempt, self.pricing.steps))
         )
-        for attempt in attempts:
+        checking = check_quotes and intent is OrderIntent.CLOSE
+        previous_mid: float | None = None
+        held_on_bad = False  # one WARNING per walk; the holds after it log at INFO
+        index = 0
+        while index < len(attempts):
+            attempt = attempts[index]
             if self.clock.now() >= deadline:
                 logger.info("%s: deadline %s reached", client_order_id, deadline)
                 break
             try:
                 quotes = self.market_data.get_leg_quotes(contracts)
             except PortError as error:
+                if checking:
+                    held_on_bad = self._hold(
+                        client_order_id, ticket, str(error), deadline, held_on_bad
+                    )
+                    continue
                 logger.warning("%s: no leg quotes (%s); skipping a step", client_order_id, error)
                 self._pause(deadline, since=self.clock.now())
+                index += 1
                 continue
             fetched_at = self.clock.now()
             paying = _pays(spread, intent, leg)
             natural = self._price(spread, intent, leg, None, quotes)
             mid = _mid(spread, leg, quotes)
+            if checking:
+                sold, bought = _by_side(spread, intent, leg, quotes)
+                problem = self.exit_quotes.problem(natural, mid, previous_mid, sold, bought)
+                previous_mid = mid
+                if problem is not None:
+                    held_on_bad = self._hold(
+                        client_order_id, ticket, problem, deadline, held_on_bad
+                    )
+                    continue
+            index += 1
             if attempt is None:
                 scheduled = natural
             else:
@@ -489,6 +539,31 @@ class ExecutionService:
             return self.pricing.leg_natural(side, quote)
         return self.pricing.leg_limit(side, attempt, quote)
 
+    def _hold(
+        self,
+        client_order_id: str,
+        ticket: OrderTicket | None,
+        problem: str,
+        deadline: datetime,
+        warned: bool,
+    ) -> bool:
+        """A bad quote: no step and no send; the live order (if any) keeps its limit while the
+        quote is fetched again shortly. Returns True: this walk has warned."""
+        holding = "nothing sent yet" if ticket is None else f"holding at {ticket.limit_price:.2f}"
+        logger.log(
+            logging.INFO if warned else logging.WARNING,
+            "%s: bad quote (%s); %s, re-quoting in %gs",
+            client_order_id,
+            problem,
+            holding,
+            self.bad_quote_wait_seconds,
+        )
+        until = min(self.clock.now() + timedelta(seconds=self.bad_quote_wait_seconds), deadline)
+        remaining = (until - self.clock.now()).total_seconds()
+        if remaining > 0:
+            self.clock.wait(remaining)
+        return True
+
     def _log_drift(self, client_order_id: str, first_mid: float | None, mid: float) -> None:
         """Logs only: the data says whether the walk should react to a moving market."""
         if not first_mid:
@@ -646,6 +721,18 @@ def _pays(spread: CalendarSpread, intent: OrderIntent, leg: SpreadLeg | None) ->
         return intent is OrderIntent.OPEN
     side = _leg(spread, leg).side
     return (side if intent is OrderIntent.OPEN else side.opposite) is Side.BUY
+
+
+def _by_side(
+    spread: CalendarSpread, intent: OrderIntent, leg: SpreadLeg | None, quotes: Quotes
+) -> tuple[list[OptionQuote], list[OptionQuote]]:
+    """The quotes of the legs this order sells, and of those it buys."""
+    sold: list[OptionQuote] = []
+    bought: list[OptionQuote] = []
+    for traded in (spread.front, spread.back) if leg is None else (_leg(spread, leg),):
+        side = traded.side if intent is OrderIntent.OPEN else traded.side.opposite
+        (bought if side is Side.BUY else sold).append(quotes[traded.contract])
+    return sold, bought
 
 
 def _mid(spread: CalendarSpread, leg: SpreadLeg | None, quotes: Quotes) -> float:

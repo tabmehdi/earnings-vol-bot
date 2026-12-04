@@ -1,6 +1,7 @@
 import logging
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
+from itertools import pairwise
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -13,13 +14,13 @@ from evbot.app.session_report import count_day
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.app.trading_bot import SessionSettings, TradingBot
 from evbot.domain.events import EarningsEvent, ReportTiming
-from evbot.domain.options import OptionContract, OptionRight
+from evbot.domain.options import OptionContract, OptionQuote, OptionRight
 from evbot.domain.orders import OrderIntent, OrderStatus, OrderTicket, SpreadLeg
 from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.snapshots import ChainSnapshot, DataFeeds
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position
-from evbot.strategy.pricing import MidWalkPolicy
+from evbot.strategy.pricing import ExitQuoteCheck, MidWalkPolicy
 from evbot.strategy.risk import RiskManager
 from evbot.strategy.sizing import FixedRiskSizer
 from tests.fakes.broker import FakeBroker
@@ -77,9 +78,12 @@ SETTINGS = SessionSettings(
     entry_cutoff_minutes_before_close=5,
     recheck_count=2,
     recheck_gap_seconds=60,
-    exit_retry_minutes=15,
     exit_deadline_time=time(15, 0),
     exit_deadline_minutes_before_close=60,
+    max_exit_walks=3,
+    exit_natural_at=time(10, 0),
+    exit_hard_stop=time(11, 0),
+    hard_stop_gap_seconds=60,
 )
 SIZER = FixedRiskSizer(max_risk_per_trade_pct=0.02, max_contracts=10)
 RISK = RiskManager(
@@ -166,6 +170,8 @@ def harness(
         5,
         2.5,
         MarketSnapshots(FakeMarketData({"AAPL": SNAPSHOT}, {"AAPL": HISTORY}), clock, 6.0),
+        ExitQuoteCheck(bad_quote_ratio=0.10, quote_jump=0.30),
+        5.0,
     )
     bot = TradingBot(
         clock,
@@ -717,16 +723,77 @@ def test_a_due_position_is_closed_at_open_plus_15() -> None:
     assert order.submitted_at == at(THU, 9, 45)
 
 
-def test_an_unfilled_exit_is_retried_every_15_minutes() -> None:
+def test_a_failed_exit_walk_is_followed_at_once_by_the_next() -> None:
     h = due_position_harness(fill_on_check=None)
 
     h.bot.run_session()
 
     starts = [t.submitted_at for t in closes(h)]
-    assert starts[:3] == [at(THU, 9, 45), at(THU, 10), at(THU, 10, 15)]
+    # The 9:45 walk takes five 20 s steps; the next one starts as it ends, not 15 min later.
+    assert starts[:2] == [at(THU, 9, 45), at(THU, 9, 45) + timedelta(seconds=100)]
     assert len({t.client_order_id for t in closes(h)}) == len(starts)
     (still_open,) = h.repository.open_positions()
     assert not still_open.exit_failed  # its front leg expires Friday: more chances
+
+
+def natural_close(position: Position) -> float:
+    front = SNAPSHOT.chain.quote(position.spread.front.contract)
+    back = SNAPSHOT.chain.quote(position.spread.back.contract)
+    return MidWalkPolicy(5, 20, 0.5).natural(OrderIntent.CLOSE, front, back)
+
+
+def test_the_third_exit_walk_prices_at_the_natural() -> None:
+    h = due_position_harness(fill_on_check=None)
+
+    h.bot.run_session()
+
+    first, second, third = closes(h)[:3]
+    natural = natural_close(held_position())
+    assert first.limit_price > natural and second.limit_price > natural  # walks from the mid
+    assert third.limit_price == natural
+
+
+def test_from_ten_every_exit_walk_prices_at_the_natural() -> None:
+    h = due_position_harness(fill_on_check=None)
+    h.bot = replace(h.bot, settings=replace(SETTINGS, max_exit_walks=99))
+
+    h.bot.run_session()
+
+    natural = natural_close(held_position())
+    before = [t for t in closes(h) if t.submitted_at < at(THU, 10)]
+    after = [t for t in closes(h) if t.submitted_at >= at(THU, 10)]
+    assert before and all(t.limit_price > natural for t in before)
+    assert after and all(t.limit_price == natural for t in after)
+
+
+# Dec 4 DOCU-like (synthetic): natural 1.61 - 1.60 = 0.01 at a mid of 0.67.
+def docu_like_market() -> FakeMarketData:
+    spread = held_position().spread
+    front, back = spread.front.contract, spread.back.contract
+    return FakeMarketData(
+        {"AAPL": SNAPSHOT},
+        {"AAPL": HISTORY},
+        leg_quotes={
+            front: OptionQuote(front, 1.00, 1.60, None, 0, 0),
+            back: OptionQuote(back, 1.61, 2.33, None, 0, 0),
+        },
+    )
+
+
+def test_at_the_hard_stop_the_natural_goes_out_whatever_the_quote(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    repository = InMemoryTradeRepository()
+    repository.save_position(held_position())
+    h = harness(events=(), repository=repository, market=docu_like_market(), fill_on_check=None)
+
+    h.bot.run_session()
+
+    starts = [t.submitted_at for t in closes(h)]
+    assert starts[0] == at(THU, 11)  # nothing sent on the bad quotes before the hard stop
+    assert all(t.limit_price == 0.01 for t in closes(h))
+    assert all(b - a >= timedelta(seconds=60) for a, b in pairwise(starts))
+    assert "check by hand" in caplog.text
 
 
 def test_on_the_expiry_day_the_last_attempt_is_natural_then_exit_failed(
@@ -748,14 +815,14 @@ def test_on_the_expiry_day_the_last_attempt_is_natural_then_exit_failed(
     assert "exit_failed" in caplog.text
 
 
-def test_an_exit_that_fills_on_a_retry_closes_the_position() -> None:
-    # The market only takes the order from 10:10: the 9:45 and 10:00 rounds miss, 10:15 fills.
+def test_an_exit_that_fills_on_a_later_walk_closes_the_position() -> None:
+    # The market only takes orders from 10:10: the walk working then fills, with no 15 min wait.
     h = due_position_harness(fill_from=at(THU, 10, 10))
 
     h.bot.run_session()
 
     assert h.repository.open_positions() == ()
-    assert [t.submitted_at for t in closes(h)] == [at(THU, 9, 45), at(THU, 10), at(THU, 10, 15)]
+    assert at(THU, 10, 9) <= closes(h)[-1].submitted_at < at(THU, 10, 10)
 
 
 def test_a_refused_calendar_exit_is_closed_leg_by_leg() -> None:
@@ -866,7 +933,7 @@ def test_a_partly_filled_exit_is_retried_until_the_whole_position_is_closed() ->
         "AAPL-2026-11-19-open:2-1",
         "AAPL-2026-11-19-open:3-1",
     ]
-    assert len(closes(h)) == 3  # one per 15-minute round, 1 contract each
+    assert len(closes(h)) == 3  # one walk each, 1 contract each
 
 
 def test_no_exit_order_is_sent_after_close_minus_5_on_an_early_close() -> None:
@@ -1142,7 +1209,10 @@ def test_an_exit_walk_started_before_the_cutoff_stops_at_close_minus_5() -> None
     repository.save_position(held_position())
     h = harness(start=at(THU, 15, 53), events=(), repository=repository, fill_on_check=None)
     slow = replace(h.bot.execution, pricing=MidWalkPolicy(5, 60, 0.5))
-    h.bot = replace(h.bot, execution=slow)
+    stepping = replace(  # no natural or hard stop before the close: a walk that steps
+        SETTINGS, max_exit_walks=99, exit_natural_at=time(16), exit_hard_stop=time(16)
+    )
+    h.bot = replace(h.bot, execution=slow, settings=stepping)
 
     h.bot.run_session()
 

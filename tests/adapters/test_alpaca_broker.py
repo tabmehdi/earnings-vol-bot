@@ -361,3 +361,27 @@ def test_held_option_contracts_are_signed_and_stocks_ignored() -> None:
     held = AlpacaTradingServer(positions=positions).broker().held_contracts()
 
     assert held == {FRONT: -3, BACK: 3}
+
+
+def test_a_multi_leg_fill_reports_each_legs_price() -> None:
+    filled = order_json("a9", status="filled", filled_qty="3", filled_avg_price="2.05")
+    for row in filled["legs"]:
+        row["filled_avg_price"] = "3.15" if row["symbol"] == BACK_OCC else "1.10"
+
+    ticket = AlpacaTradingServer(orders={"a9": filled}).broker().order(known("a9"))
+
+    assert (ticket.front_fill_price, ticket.back_fill_price) == (1.10, 3.15)
+
+
+def test_a_single_leg_fill_reports_its_own_legs_price() -> None:
+    filled = leg_order_json("a9", status="filled", filled_qty="3", filled_avg_price="1.12")
+
+    ticket = AlpacaTradingServer(orders={"a9": filled}).broker().order(known("a9", SpreadLeg.FRONT))
+
+    assert (ticket.front_fill_price, ticket.back_fill_price) == (1.12, None)
+
+
+def test_an_unfilled_order_has_no_leg_prices() -> None:
+    ticket = AlpacaTradingServer(orders={"a9": order_json("a9")}).broker().order(known("a9"))
+
+    assert (ticket.front_fill_price, ticket.back_fill_price) == (None, None)

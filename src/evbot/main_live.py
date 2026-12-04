@@ -25,6 +25,7 @@ from evbot.adapters.nasdaq_earnings_calendar import NasdaqEarningsCalendar
 from evbot.adapters.parquet_snapshot_store import ParquetSnapshotStore
 from evbot.adapters.rate_limiter import TokenBucket
 from evbot.app.execution import ExecutionService
+from evbot.app.market_snapshot import MarketSnapshots
 from evbot.app.quote_audit import (
     AuditReport,
     ContractAudit,
@@ -33,12 +34,14 @@ from evbot.app.quote_audit import (
     summarize,
 )
 from evbot.app.scanner import MARKET_DATA, QUOTE_FRESHNESS, Scanner, ScanUniverse
+from evbot.app.session_report import count_day
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.app.trading_bot import SessionSettings, TradingBot
 from evbot.config import MarketDataConfig, StrategyConfig, load_config
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.market_time import NEW_YORK
 from evbot.domain.scans import ScanKind, ScanRecord
+from evbot.domain.sessions import SessionRecord
 from evbot.domain.signals import Signal, Verdict
 from evbot.domain.snapshots import DataFeeds
 from evbot.ports.errors import BrokerError
@@ -112,6 +115,52 @@ def build_http(
     )
 
 
+def build_market_data(
+    config: StrategyConfig, clock: MarketClock, http: JsonGetter, key_id: str, secret_key: str
+) -> AlpacaMarketData:
+    market = config.market_data
+    return AlpacaMarketData(
+        http,
+        clock,
+        market.data_base_url,
+        market.trading_base_url,
+        key_id,
+        secret_key,
+        feeds=DataFeeds(market.options_feed, market.spot_feed, market.history_feed),
+        chain_max_days=market.chain_max_days,
+        strike_range_pct=market.strike_range_pct,
+        max_quote_age_seconds=market.max_quote_age_seconds,
+    )
+
+
+SNAPSHOT_CALLS = 3  # both legs, the back alone (expired front), the spot
+
+
+def build_snapshots(
+    config: StrategyConfig,
+    clock: MarketClock,
+    session: requests.Session,
+    key_id: str,
+    secret_key: str,
+) -> MarketSnapshots:
+    """Best-effort market snapshots for the records, on a client that cannot slow the bot: a
+    short timeout, no retries, and a rate budget of its own that is never waited for."""
+    market = config.market_data
+    http = RequestsJsonHttpClient(
+        session,
+        market.snapshot_timeout_seconds,
+        max_retries=0,
+        backoff_seconds=market.backoff_seconds,
+        limiter=TokenBucket(market.snapshot_requests_per_minute, capacity=SNAPSHOT_CALLS),
+        wait_for_limit=False,
+    )
+    return MarketSnapshots(
+        build_market_data(config, clock, http, key_id, secret_key),
+        clock,
+        budget_seconds=SNAPSHOT_CALLS * market.snapshot_timeout_seconds,
+    )
+
+
 def build_scanner(
     config: StrategyConfig,
     clock: MarketClock,
@@ -127,18 +176,7 @@ def build_scanner(
         clock=clock,
         trading_calendar=calendar,
         earnings=NasdaqEarningsCalendar(nasdaq_http, market.earnings_url),
-        market_data=AlpacaMarketData(
-            alpaca_http,
-            clock,
-            market.data_base_url,
-            market.trading_base_url,
-            key_id,
-            secret_key,
-            feeds=DataFeeds(market.options_feed, market.spot_feed, market.history_feed),
-            chain_max_days=market.chain_max_days,
-            strike_range_pct=market.strike_range_pct,
-            max_quote_age_seconds=market.max_quote_age_seconds,
-        ),
+        market_data=build_market_data(config, clock, alpaca_http, key_id, secret_key),
         store=ParquetSnapshotStore(Path(config.storage.snapshot_dir)),
         repository=JsonlTradeRepository(
             Path(config.storage.signals_dir), Path(config.storage.trades_dir)
@@ -174,6 +212,7 @@ def build_trading_bot(
     key_id: str,
     secret_key: str,
     paper: bool,
+    snapshots: MarketSnapshots,
 ) -> TradingBot:
     """Raises BrokerError unless paper trading is configured."""
     execution_config = config.execution
@@ -194,6 +233,7 @@ def build_trading_bot(
         execution_config.max_quote_drift_pct,
         execution_config.order_lookup_attempts,
         execution_config.order_lookup_gap_seconds,
+        snapshots,
     )
     return TradingBot(
         clock,
@@ -315,7 +355,7 @@ def _calendar_lines(audited: SignalAudit) -> list[str]:
             for _, debit in audited.recorded_debits
         )
         lines.append(
-            f"  calendar print {printed.at.astimezone(NEW_YORK):%H:%M:%S} x{printed.size}: "
+            f"  calendar print {printed.traded_at.astimezone(NEW_YORK):%H:%M:%S} x{printed.size}: "
             f"debit {printed.debit:.2f} (front {printed.front_price:.2f}, "
             f"back {printed.back_price:.2f}); {versus or 'nothing recorded'}"
         )
@@ -515,13 +555,22 @@ def _run_preview(
 def _run_session(
     config: StrategyConfig, key_id: str, secret_key: str, fred_key: str | None
 ) -> None:
-    """Exit code 1 lets systemd restart a crash; 2 (configuration) stops it."""
+    """Exit code 1 lets systemd restart a crash; 2 (configuration) stops it. Every run,
+    whatever happens, appends one line to the sessions log."""
     clock = MarketClock()
-    today = clock.now().date()
+    started = clock.now()
+    today = started.date()
     handlers = _log_to(Path(config.storage.logs_dir) / f"session_{today:%Y-%m-%d}.log")
+    errors = _ErrorCount()
+    logger.addHandler(errors)
     lock = ScanLock(Path(config.storage.locks_dir) / f"session_{today:%Y-%m-%d}.lock")
+    repository = JsonlTradeRepository(
+        Path(config.storage.signals_dir), Path(config.storage.trades_dir)
+    )
+    status, equity = "failed", None
     try:
         if not lock.acquire():
+            status = "already_running"
             logger.info("another session is running (lock %s); exiting", lock.path)
             return
         logger.info("session started for %s", today)
@@ -538,14 +587,18 @@ def _run_session(
                 config, clock, alpaca_http, nasdaq_http, key_id, secret_key, rates
             )
             paper = os.environ.get("ALPACA_PAPER", "").lower() == "true"
+            snapshots = build_snapshots(config, clock, alpaca_session, key_id, secret_key)
             try:
                 bot = build_trading_bot(
-                    config, clock, scanner, alpaca_http, key_id, secret_key, paper
+                    config, clock, scanner, alpaca_http, key_id, secret_key, paper, snapshots
                 )
             except BrokerError as error:
+                status = "config_error"
                 logger.error("%s", error)
                 raise SystemExit(2) from None
             bot.run_session()
+            equity = bot.equity()
+        status = "finished"
         logger.info("session finished")
     except SystemExit:
         raise
@@ -553,10 +606,53 @@ def _run_session(
         logger.exception("session failed")
         raise SystemExit(1) from None
     finally:
+        _record_session(repository, today, started, clock.now(), status, equity, errors.count)
         lock.release()
+        logger.removeHandler(errors)
         for handler in handlers:
             logger.removeHandler(handler)
             handler.close()
+
+
+class _ErrorCount(logging.Handler):
+    """Counts this run's ERROR log records, for the sessions line."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self.count = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.count += 1
+
+
+def _record_session(
+    repository: JsonlTradeRepository,
+    day: date,
+    started: datetime,
+    finished: datetime,
+    status: str,
+    equity: float | None,
+    errors: int,
+) -> None:
+    """Never raises: it runs in a finally, where an error would hide the run's own outcome."""
+    try:
+        counts = count_day(repository, day)
+        repository.save_session(
+            SessionRecord(
+                day,
+                started,
+                finished,
+                status,
+                equity,
+                counts.scans,
+                counts.candidates,
+                counts.orders_sent,
+                counts.fills,
+                errors,
+            )
+        )
+    except Exception:
+        logger.exception("could not record the session")
 
 
 def _log_to(path: Path) -> list[logging.Handler]:

@@ -70,6 +70,8 @@ class MarketDataConfig:
     nasdaq_requests_per_minute: int
     fred_url: str
     fred_series: str
+    snapshot_timeout_seconds: float
+    snapshot_requests_per_minute: int
     fred_requests_per_minute: int
 
 

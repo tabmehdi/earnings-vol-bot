@@ -59,6 +59,8 @@ class Signal:
     verdict: Verdict
     spread: CalendarSpread | None
     prices: SignalPrices | None = None
+    signal_id: str = ""  # given when the scan records it; empty in records written before ids
+    chain_as_of: datetime | None = None  # the option chain it was decided on (its Parquet key)
 
     def __post_init__(self) -> None:
         names = [f.name for f in self.filters]

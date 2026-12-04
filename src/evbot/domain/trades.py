@@ -21,6 +21,9 @@ class Fill:
     front: LegPrices | None = None
     back: LegPrices | None = None
     order_id: str = ""  # the broker order that filled, so a fill is never applied twice
+    spot: float | None = None  # the underlying when the fill was seen
+    front_fill_price: float | None = None  # what each leg filled at, as the broker reports it
+    back_fill_price: float | None = None
 
     def __post_init__(self) -> None:
         if self.quantity <= 0:
@@ -51,6 +54,7 @@ class Position:
     exit_failed: bool = False  # still open after the last exit attempt; needs a look
     front_closed: Fill | None = None  # the front bought back on its own: long back only
     spread_cost: SpreadCostEstimate | None = None  # estimated at entry, from the quotes
+    entry_signal_id: str = ""  # the re-check signal that led to the entry
 
     def __post_init__(self) -> None:
         if self.entry.net_price < 0:

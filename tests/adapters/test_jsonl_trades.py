@@ -5,7 +5,14 @@ from pathlib import Path
 
 from evbot.adapters.jsonl_trade_repository import JsonlTradeRepository
 from evbot.domain.options import OptionContract, OptionRight
-from evbot.domain.orders import OrderIntent, OrderPricing, OrderStatus, OrderTicket, SpreadLeg
+from evbot.domain.orders import (
+    MarketSnapshot,
+    OrderIntent,
+    OrderPricing,
+    OrderStatus,
+    OrderTicket,
+    SpreadLeg,
+)
 from evbot.domain.signals import LegPrices
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position, SpreadCostEstimate
@@ -246,3 +253,80 @@ def test_a_fill_keeps_its_order_id_and_closed_positions_are_listed(tmp_path: Pat
 
     assert repo.all_positions() == (closed,)
     assert repo.open_positions() == ()
+
+
+# What a fill and an order keep of the market
+
+
+SNAP = MarketSnapshot(
+    LegPrices(1.00, 1.10, 1.05, None, OPENED),
+    LegPrices(3.00, 3.20, 3.10, None, OPENED),
+    101.5,
+    OPENED,
+    OPENED,
+)
+
+
+def test_a_fill_order_row_keeps_its_market_and_leg_prices(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    pricing = OrderPricing(0, 2.05, 2.05, False, OPENED, None, None, spot=101.4, spot_at=OPENED)
+    filled = OrderTicket(
+        "o-1",
+        "AAPL-2026-11-20-open",
+        SPREAD,
+        OrderIntent.OPEN,
+        3,
+        2.05,
+        OrderStatus.FILLED,
+        OPENED,
+        3,
+        2.05,
+        priced_from=pricing,
+        fill_market=SNAP,
+        front_fill_price=1.04,
+        back_fill_price=3.09,
+    )
+
+    repo.save_order(filled)
+
+    assert repo.orders_on(date(2026, 11, 19)) == (filled,)
+
+
+def test_a_position_keeps_its_signal_and_fill_market(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    entry = replace(FILL, spot=101.5, front_fill_price=1.04, back_fill_price=3.09)
+    position = replace(POSITION, entry=entry, entry_signal_id="sig-1")
+
+    repo.save_position(position)
+
+    assert repo.open_positions() == (position,)
+
+
+def test_order_rows_and_positions_saved_before_these_fields_still_load(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    repo.save_position(POSITION)
+    (saved,) = (tmp_path / "trades" / "positions").iterdir()
+    fields = json.loads(saved.read_text(encoding="utf-8"))
+    fields.pop("entry_signal_id")
+    for key in ("spot", "front_fill_price", "back_fill_price"):
+        fields["entry"].pop(key)
+    saved.write_text(json.dumps(fields), encoding="utf-8")
+
+    (loaded,) = repo.open_positions()
+
+    assert loaded.entry_signal_id == "" and loaded.entry.spot is None
+
+
+def test_an_order_row_saved_before_fills_kept_their_market_still_loads(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    working = OrderTicket(
+        "o-1", "c-1", SPREAD, OrderIntent.OPEN, 1, 2.0, OrderStatus.WORKING, OPENED
+    )
+    repo.save_order(working)
+    (log,) = (tmp_path / "trades" / "orders").iterdir()
+    row = json.loads(log.read_text(encoding="utf-8"))
+    for key in ("fill_market", "front_fill_price", "back_fill_price"):
+        row.pop(key)
+    log.write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    assert repo.orders_on(date(2026, 11, 19)) == (working,)

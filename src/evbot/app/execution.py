@@ -4,8 +4,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
+from evbot.app.market_snapshot import MarketSnapshots
 from evbot.domain.options import OptionContract, OptionQuote
 from evbot.domain.orders import (
+    MarketSnapshot,
     OrderIntent,
     OrderPricing,
     OrderStatus,
@@ -30,7 +32,7 @@ Quotes = Mapping[OptionContract, OptionQuote]
 @dataclass(frozen=True, slots=True)
 class _Outcome:
     ticket: OrderTicket | None
-    quotes: Quotes | None  # the market of the traded contracts when the fill was seen
+    market: MarketSnapshot | None  # both legs and the spot when the fill was seen
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +56,12 @@ class ExecutionService:
     An order state with a fill is saved only after the positions it changes, so a crash in
     between leaves the order unsettled and reconciliation finds the position already shows it.
 
+    For the records, a market snapshot (both legs and the spot) is taken right after every
+    send and when a fill is seen. It is best effort and never costs the walk time: a pause
+    runs from the send, so the snapshot is taken out of it, and none is taken that could run
+    past a deadline. A legged exit's front buy-back takes none, so the back sale goes out at
+    once; that sale's own send snapshot records both legs a moment later.
+
     A close goes out as one calendar (mleg) order. If the broker refuses it, the calendar is
     closed leg by leg: first the short front is bought back (that removes the assignment
     risk), then the long back is sold, each with its own walk. A position whose front is
@@ -69,6 +77,7 @@ class ExecutionService:
     max_quote_drift_pct: float
     lookup_attempts: int
     lookup_gap_seconds: float
+    snapshots: MarketSnapshots
 
     def open(
         self,
@@ -81,6 +90,7 @@ class ExecutionService:
         position_id: str | None = None,
         max_price: float | None = None,
         spread_cost: SpreadCostEstimate | None = None,
+        signal_id: str = "",
     ) -> Position | None:
         """position_id defaults to client_order_id; a second order for the same entry (the
         natural-price attempt) passes the first one's id, so a restart still finds it.
@@ -103,7 +113,12 @@ class ExecutionService:
         if filled is None:
             return None
         position = Position(
-            spread, filled, position_id=position_id, exit_at=exit_at, spread_cost=spread_cost
+            spread,
+            filled,
+            position_id=position_id,
+            exit_at=exit_at,
+            spread_cost=spread_cost,
+            entry_signal_id=signal_id,
         )
         self.repository.save_position(position)
         self._record_fill(outcome)
@@ -156,6 +171,7 @@ class ExecutionService:
             at_natural,
             SpreadLeg.FRONT,
             position_id=position.position_id,
+            fill_snapshot=False,  # the back sale goes out right away
         )
         bought = self._leg_fill(outcome, position.spread.front.contract)
         if bought is None:
@@ -199,9 +215,12 @@ class ExecutionService:
             sold.net_price - bought.net_price,
             sold.quantity,
             sold.filled_at,
-            front=bought.front,
+            front=sold.front or bought.front,
             back=sold.back,
             order_id=sold.order_id,
+            spot=sold.spot,
+            front_fill_price=bought.net_price,
+            back_fill_price=sold.net_price,
         )
         result = self._closed(position, exit_fill)
         self._record_fill(outcome)
@@ -268,6 +287,7 @@ class ExecutionService:
         leg: SpreadLeg | None = None,
         ceiling: float | None = None,
         position_id: str = "",
+        fill_snapshot: bool = True,
     ) -> _Outcome:
         ticket = self.broker.find_order(client_order_id, spread)
         if ticket is not None:
@@ -303,7 +323,7 @@ class ExecutionService:
                 quotes = self.market_data.get_leg_quotes(contracts)
             except PortError as error:
                 logger.warning("%s: no leg quotes (%s); skipping a step", client_order_id, error)
-                self._pause(deadline)
+                self._pause(deadline, since=self.clock.now())
                 continue
             fetched_at = self.clock.now()
             paying = _pays(spread, intent, leg)
@@ -347,6 +367,7 @@ class ExecutionService:
                 _prices_of(quotes, spread.front.contract),
                 _prices_of(quotes, spread.back.contract),
             )
+            sent_at = self.clock.now()
             if ticket is not None and price == ticket.limit_price:
                 logger.info(
                     "%s: holding at %.2f (step %.2f, natural now %.2f)",
@@ -385,28 +406,39 @@ class ExecutionService:
                         ticket = self.broker.replace(ticket, price, sent_id)
                 except BrokerError as error:
                     ticket = self._recover(pending, client_order_id, spread, deadline, error)
+                sent_at = self.clock.now()
+                # Taken out of the pause that follows: the next step is timed from sent_at.
+                market = self.snapshots.take(spread, deadline)
+                pricing = replace(
+                    pricing,
+                    front=pricing.front or market.front,
+                    back=pricing.back or market.back,
+                    spot=market.spot,
+                    spot_at=market.spot_at,
+                )
             ticket = replace(ticket, priced_from=pricing, position_id=position_id)
             self._record(ticket)
             if ticket.status is OrderStatus.REJECTED:
                 earlier = self._earlier_fill(replaced)
                 if earlier is not None:
-                    return _Outcome(earlier, self._quotes_or(contracts, quotes))
+                    return self._filled(earlier, spread, deadline, fill_snapshot)
                 logger.warning("%s: rejected at %.2f", client_order_id, price)
                 return _Outcome(ticket, None)
             if not ticket.is_done and ticket.status is not OrderStatus.PARTIALLY_FILLED:
-                self._pause(deadline)
+                self._pause(deadline, since=sent_at)
                 ticket = self._check(ticket)
             if ticket.status is OrderStatus.FILLED:
-                return _Outcome(ticket, self._quotes_or(contracts, quotes))
+                return self._filled(ticket, spread, deadline, fill_snapshot)
             if ticket.status is OrderStatus.REJECTED:
                 earlier = self._earlier_fill(replaced)
                 if earlier is not None:
-                    return _Outcome(earlier, self._quotes_or(contracts, quotes))
+                    return self._filled(earlier, spread, deadline, fill_snapshot)
             if ticket.is_done:
                 # Refused after it was accepted, or cancelled outside the bot: never re-price.
                 logger.warning("%s: order ended as %s", client_order_id, ticket.status.value)
-                filled = ticket.filled_quantity > 0
-                return _Outcome(ticket, self._quotes_or(contracts, quotes) if filled else None)
+                if ticket.filled_quantity:
+                    return self._filled(ticket, spread, deadline, fill_snapshot)
+                return _Outcome(ticket, None)
             if ticket.status is OrderStatus.PARTIALLY_FILLED:
                 # Never re-price a partly filled order: a replacement may not carry its fills.
                 logger.info(
@@ -422,10 +454,17 @@ class ExecutionService:
             logger.info(
                 "%s: cancelled the working order (%s)", client_order_id, ticket.status.value
             )
-        filled_quotes = (
-            self._quotes_or(contracts, quotes) if ticket and ticket.filled_quantity else None
-        )
-        return _Outcome(ticket, filled_quotes)
+        if ticket is not None and ticket.filled_quantity:
+            return self._filled(ticket, spread, deadline, fill_snapshot)
+        return _Outcome(ticket, None)
+
+    def _filled(
+        self, ticket: OrderTicket, spread: CalendarSpread, deadline: datetime, snapshot: bool
+    ) -> _Outcome:
+        """The walk's end with a fill: the market right after it, kept on the order and its
+        fills (none when the caller sends another order at once)."""
+        market = self.snapshots.take(spread, deadline) if snapshot else None
+        return _Outcome(replace(ticket, fill_market=market), market)
 
     def _price(
         self,
@@ -542,18 +581,13 @@ class ExecutionService:
         if outcome.ticket is not None and outcome.ticket.filled_quantity:
             self.repository.save_order(outcome.ticket)
 
-    def _pause(self, deadline: datetime) -> None:
-        remaining = (deadline - self.clock.now()).total_seconds()
+    def _pause(self, deadline: datetime, since: datetime) -> None:
+        """Until one step after since (or the deadline): time spent since then, on a snapshot
+        for instance, comes out of the pause, not on top of it."""
+        until = min(since + timedelta(seconds=self.pricing.step_seconds), deadline)
+        remaining = (until - self.clock.now()).total_seconds()
         if remaining > 0:
-            self.clock.wait(min(self.pricing.step_seconds, remaining))
-
-    def _quotes_or(
-        self, contracts: tuple[OptionContract, ...], fallback: Quotes | None
-    ) -> Quotes | None:
-        try:
-            return self.market_data.get_leg_quotes(contracts)
-        except PortError:
-            return fallback
+            self.clock.wait(remaining)
 
     # Fills
 
@@ -561,35 +595,36 @@ class ExecutionService:
         ticket = outcome.ticket
         if ticket is None or ticket.filled_quantity == 0 or ticket.fill_price is None:
             return None
-        front = back = None
-        if outcome.quotes is not None:
-            front = _leg_prices(outcome.quotes[ticket.spread.front.contract])
-            back = _leg_prices(outcome.quotes[ticket.spread.back.contract])
+        market = outcome.market
         return Fill(
             ticket.fill_price,
             ticket.filled_quantity,
             ticket.broker_filled_at or self.clock.now(),
-            front=front,
-            back=back,
+            front=market.front if market else None,
+            back=market.back if market else None,
             order_id=ticket.order_id,
+            spot=market.spot if market else None,
+            front_fill_price=ticket.front_fill_price,
+            back_fill_price=ticket.back_fill_price,
         )
 
     def _leg_fill(self, outcome: _Outcome, contract: OptionContract) -> Fill | None:
-        """One leg's fill, its market kept on the side it trades (front or back)."""
+        """One leg's fill (priced per contract of that leg), with both legs' market."""
         ticket = outcome.ticket
         if ticket is None or ticket.filled_quantity == 0 or ticket.fill_price is None:
             return None
-        market = None
-        if outcome.quotes is not None:
-            market = _leg_prices(outcome.quotes[contract])
+        market = outcome.market
         is_front = contract == ticket.spread.front.contract
         return Fill(
             ticket.fill_price,
             ticket.filled_quantity,
             ticket.broker_filled_at or self.clock.now(),
-            front=market if is_front else None,
-            back=None if is_front else market,
+            front=market.front if market else None,
+            back=market.back if market else None,
             order_id=ticket.order_id,
+            spot=market.spot if market else None,
+            front_fill_price=ticket.fill_price if is_front else None,
+            back_fill_price=None if is_front else ticket.fill_price,
         )
 
 

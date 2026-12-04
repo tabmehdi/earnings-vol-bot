@@ -1,10 +1,15 @@
 import json
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from evbot.adapters.jsonl_trade_repository import JsonlTradeRepository
+from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.scans import ScanKind, ScanRecord
+from evbot.domain.sessions import SessionRecord
 from evbot.domain.signals import FilterResult, Signal, SignalMetrics, Verdict
 from evbot.strategy.evaluator import MarketContext
 from tests.fixtures.market import AS_OF, BACKWARDATED, EVENT, MONTHLIES, build_chain
@@ -129,3 +134,95 @@ def test_files_written_before_the_rate_was_recorded_still_read(tmp_path: Path) -
     scan = JsonlTradeRepository(tmp_path).scans_on(NY_DAY)[0]
 
     assert (scan.risk_free_rate, scan.rate_source) == (None, None)
+
+
+# Signal ids and the chain pointer
+
+
+def test_a_signal_keeps_its_id_and_chain_time(tmp_path: Path) -> None:
+    repo = JsonlTradeRepository(tmp_path)
+    signal = replace(recommended_signal(), signal_id="sig-1", chain_as_of=AS_OF)
+    scan = replace(record(), signals=(signal,))
+
+    repo.save_scan(scan)
+
+    (loaded,) = repo.scans_on(NY_DAY)[0].signals
+    assert (loaded.signal_id, loaded.chain_as_of) == ("sig-1", AS_OF)
+
+
+def test_a_signal_saved_before_ids_still_loads(tmp_path: Path) -> None:
+    repo = JsonlTradeRepository(tmp_path)
+    repo.save_scan(record())
+    (path,) = (tmp_path / "date=2026-11-09").glob("*.jsonl")
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    for line in lines[1:]:
+        line.pop("signal_id", None)
+        line.pop("chain_as_of", None)
+    path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+
+    signal = repo.scans_on(NY_DAY)[0].signals[0]
+
+    assert (signal.signal_id, signal.chain_as_of) == ("", None)
+
+
+# The full earnings list, calendar prints and session lines
+
+
+def test_the_earnings_list_is_one_file_per_day_and_a_rewrite_replaces_it(tmp_path: Path) -> None:
+    repo = JsonlTradeRepository(tmp_path)
+    aapl = EarningsEvent("AAPL", date(2026, 11, 10), ReportTiming.BMO)
+    msft = EarningsEvent("MSFT", date(2026, 11, 9), ReportTiming.AMC)
+    repo.save_earnings(NY_DAY, (aapl,))
+
+    repo.save_earnings(NY_DAY, (aapl, msft))
+
+    path = tmp_path / "earnings" / "seen=2026-11-09.jsonl"
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert rows == [
+        {"report_date": "2026-11-10", "symbol": "AAPL", "timing": "bmo"},
+        {"report_date": "2026-11-09", "symbol": "MSFT", "timing": "amc"},
+    ]
+
+
+def test_calendar_prints_are_saved_per_audited_day(tmp_path: Path) -> None:
+    repo = JsonlTradeRepository(tmp_path)
+    spread = recommended_signal().spread
+    assert spread is not None
+    printed = CalendarPrint(spread, STARTED, 3, 4.45, 5.95)
+
+    repo.save_calendar_prints(NY_DAY, (printed,))
+
+    path = tmp_path / "calendar_prints" / "date=2026-11-09.jsonl"
+    (row,) = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert row["symbol"] == spread.underlying
+    assert (row["front_expiry"], row["back_expiry"], row["strike"]) == (
+        spread.front.contract.expiry.isoformat(),
+        spread.back.contract.expiry.isoformat(),
+        spread.strike,
+    )
+    assert (row["size"], row["front_price"], row["back_price"]) == (3, 4.45, 5.95)
+    assert row["debit"] == pytest.approx(1.50)
+
+
+def test_session_lines_are_appended(tmp_path: Path) -> None:
+    repo = JsonlTradeRepository(tmp_path, tmp_path / "trades")
+    first = SessionRecord(NY_DAY, STARTED, STARTED, "finished", 100000.0, 3, 1, 6, 0, 0)
+
+    repo.save_session(first)
+    repo.save_session(replace(first, status="failed", errors=2, equity=None))
+
+    lines = (tmp_path / "trades" / "sessions.jsonl").read_text(encoding="utf-8").splitlines()
+    rows = [json.loads(line) for line in lines]
+    assert [row["status"] for row in rows] == ["finished", "failed"]
+    assert rows[0] == {
+        "date": "2026-11-09",
+        "started_at": STARTED.isoformat(),
+        "finished_at": STARTED.isoformat(),
+        "status": "finished",
+        "equity": 100000.0,
+        "scans": 3,
+        "candidates": 1,
+        "orders_sent": 6,
+        "fills": 0,
+        "errors": 0,
+    }

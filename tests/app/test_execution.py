@@ -7,8 +7,9 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from evbot.app.execution import ExecutionService
+from evbot.app.market_snapshot import MarketSnapshots
 from evbot.domain.options import OptionContract, OptionQuote, OptionRight
-from evbot.domain.orders import OrderIntent, OrderStatus, SpreadLeg
+from evbot.domain.orders import OrderIntent, OrderPricing, OrderStatus, OrderTicket, SpreadLeg
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position
 from evbot.ports.errors import BrokerError
@@ -34,6 +35,12 @@ QUOTES = {
 CID = "AAPL-2026-11-20-open"
 
 
+def snapshots_for(clock: AdvancingClock, market: object = None) -> MarketSnapshots:
+    """Records' market snapshots, from their own fake so walk fetch counts stay put."""
+    source = market or FakeMarketData({}, {}, leg_quotes=dict(QUOTES), spot=101.0)
+    return MarketSnapshots(source, clock, budget_seconds=6.0)  # type: ignore[arg-type]
+
+
 def service(
     **broker_options: object,
 ) -> tuple[ExecutionService, FakeBroker, InMemoryTradeRepository]:
@@ -42,10 +49,30 @@ def service(
     repository = InMemoryTradeRepository()
     market = FakeMarketData({}, {}, leg_quotes=dict(QUOTES))
     return (
-        ExecutionService(broker, market, POLICY, repository, clock, DRIFT, LOOKUPS, LOOKUP_GAP),
+        ExecutionService(
+            broker,
+            market,
+            POLICY,
+            repository,
+            clock,
+            DRIFT,
+            LOOKUPS,
+            LOOKUP_GAP,
+            snapshots_for(clock),
+        ),
         broker,
         repository,
     )
+
+
+def per_attempt(repository: InMemoryTradeRepository) -> list[OrderPricing]:
+    """Each attempt's pricing once, in attempt order: the last record of each attempt (the sent
+    row, which also holds the spot taken after the send)."""
+    found: dict[object, OrderPricing] = {}
+    for order in repository.orders:
+        if order.priced_from is not None:
+            found[order.priced_from.attempt, order.priced_from.fetched_at] = order.priced_from
+    return list(found.values())
 
 
 def open_trade(execution: ExecutionService, deadline_minutes: float = 10) -> Position | None:
@@ -384,7 +411,17 @@ def sequenced(
     broker = FakeBroker(clock, **broker_options)  # type: ignore[arg-type]
     repository = InMemoryTradeRepository()
     return (
-        ExecutionService(broker, market, POLICY, repository, clock, DRIFT, LOOKUPS, LOOKUP_GAP),
+        ExecutionService(
+            broker,
+            market,
+            POLICY,
+            repository,
+            clock,
+            DRIFT,
+            LOOKUPS,
+            LOOKUP_GAP,
+            snapshots_for(clock),
+        ),
         broker,
         repository,
     )
@@ -434,7 +471,15 @@ def test_a_restart_after_a_crash_mid_walk_resumes_the_live_order() -> None:
     crashing = QuoteSequence([dict(QUOTES)], crash_on=4)  # after the submit, -r1 and -r2
     with pytest.raises(Crash):
         ExecutionService(
-            broker, crashing, POLICY, repository, clock, DRIFT, LOOKUPS, LOOKUP_GAP
+            broker,
+            crashing,
+            POLICY,
+            repository,
+            clock,
+            DRIFT,
+            LOOKUPS,
+            LOOKUP_GAP,
+            snapshots_for(clock),
         ).open(SPREAD, 3, CID, START + timedelta(minutes=10), EXIT_AT)
     restarted = ExecutionService(
         broker,
@@ -445,6 +490,7 @@ def test_a_restart_after_a_crash_mid_walk_resumes_the_live_order() -> None:
         DRIFT,
         LOOKUPS,
         LOOKUP_GAP,
+        snapshots_for(clock),
     )
 
     restarted.open(SPREAD, 3, CID, START + timedelta(minutes=10), EXIT_AT)
@@ -487,7 +533,7 @@ def test_each_attempt_records_the_quotes_its_limit_came_from() -> None:
     open_trade(execution)
 
     # One record per attempt; later status records (the cancel) repeat the last attempt's.
-    attempts = list(dict.fromkeys(o.priced_from for o in repository.orders if o.priced_from))
+    attempts = per_attempt(repository)
     assert [p.attempt for p in attempts] == [0, 1, 2, 3, 4]
     assert repository.orders[-1].status is OrderStatus.CANCELLED
     assert repository.orders[-1].priced_from == attempts[-1]
@@ -557,7 +603,7 @@ def test_a_dipping_mid_still_walks_up_to_the_first_quotes_cap() -> None:
     open_trade(execution)
 
     assert [price for _, price in broker.replaced] == [2.13, 2.17, 2.21, 2.25]
-    attempts = list(dict.fromkeys(o.priced_from for o in repository.orders if o.priced_from))
+    attempts = per_attempt(repository)
     assert [p.scheduled for p in attempts] == [2.10, 2.13, 2.17, 2.21, 2.25]
     assert not any(p.held for p in attempts)
 
@@ -574,7 +620,7 @@ def test_an_opening_limit_never_goes_above_the_current_natural() -> None:
 
     assert [price for _, price in broker.replaced] == [2.13, 2.15, 2.21, 2.25]
     # One pricing per attempt; its pending and sent records carry the same one.
-    third = list(dict.fromkeys(o.priced_from for o in repository.orders if o.priced_from))[2]
+    third = per_attempt(repository)[2]
     assert third is not None and (third.scheduled, third.limit) == (2.17, 2.15)
 
 
@@ -767,3 +813,157 @@ def test_a_partly_filled_exit_leaves_the_rest_open_for_the_next_round() -> None:
     assert remaining.exit_at == EXIT_AT and not remaining.exit_failed
     assert repository.open_positions() == (remaining,)
     assert broker.replaced == []
+
+
+# Market data on every send and every fill, never at the walk's expense
+
+
+@dataclass
+class SlowSnapshots:
+    """Every call takes 2 s of the clock, as a broker near its timeout would."""
+
+    inner: FakeMarketData
+    clock: AdvancingClock
+
+    def get_leg_quotes(self, contracts: Any) -> Any:
+        self.clock.wait(2.0)
+        return self.inner.get_leg_quotes(contracts)
+
+    def get_spot(self, symbol: str) -> Any:
+        self.clock.wait(2.0)
+        return self.inner.get_spot(symbol)
+
+
+def with_snapshots(
+    source: Any, **broker_options: object
+) -> tuple[ExecutionService, FakeBroker, InMemoryTradeRepository, AdvancingClock]:
+    clock = AdvancingClock(START)
+    broker = FakeBroker(clock, **broker_options)  # type: ignore[arg-type]
+    repository = InMemoryTradeRepository()
+    market = FakeMarketData({}, {}, leg_quotes=dict(QUOTES))
+    snapshots = MarketSnapshots(source(clock) if callable(source) else source, clock, 6.0)
+    execution = ExecutionService(
+        broker, market, POLICY, repository, clock, DRIFT, LOOKUPS, LOOKUP_GAP, snapshots
+    )
+    return execution, broker, repository, clock
+
+
+def sends(repository: InMemoryTradeRepository) -> list[OrderTicket]:
+    return [o for o in repository.orders if o.status is OrderStatus.WORKING and o.priced_from]
+
+
+def test_every_send_records_the_spot_with_both_legs() -> None:
+    execution, _, repository = service(fill_on_check=None)
+
+    open_trade(execution)
+
+    assert len(sends(repository)) == 5
+    for sent in sends(repository):
+        assert sent.priced_from is not None and sent.priced_from.spot == 101.0
+        assert sent.priced_from.front is not None and sent.priced_from.back is not None
+
+
+def test_a_fill_records_both_legs_the_spot_and_the_brokers_leg_prices() -> None:
+    execution, _, repository = service(leg_fill_prices=(1.05, 3.15))
+
+    position = open_trade(execution)
+
+    filled = [o for o in repository.orders if o.status is OrderStatus.FILLED][-1]
+    assert filled.fill_market is not None and filled.fill_market.spot == 101.0
+    assert filled.fill_market.front is not None and filled.fill_market.front.bid == 1.00
+    assert filled.fill_market.back is not None and filled.fill_market.back.ask == 3.40
+    assert (filled.front_fill_price, filled.back_fill_price) == (1.05, 3.15)
+    assert position is not None and position.entry.spot == 101.0
+    assert (position.entry.front_fill_price, position.entry.back_fill_price) == (1.05, 3.15)
+
+
+def test_a_slow_snapshot_never_delays_the_next_send() -> None:
+    # Each snapshot call takes 2 s; the pause runs from the send, so steps stay 20 s apart.
+    execution, _, repository, _ = with_snapshots(
+        lambda clock: SlowSnapshots(FakeMarketData({}, {}, leg_quotes=dict(QUOTES)), clock),
+        fill_on_check=None,
+    )
+
+    open_trade(execution)
+
+    pending = [o.submitted_at for o in repository.orders if o.status is OrderStatus.PENDING]
+    assert pending == [START + timedelta(seconds=20 * step) for step in range(5)]
+
+
+def test_a_failing_snapshot_leaves_the_order_flow_unchanged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    broken = FakeMarketData({}, {}, spot_fails=True)  # no leg quotes and no spot
+    execution, broker, repository, _ = with_snapshots(broken, fill_at_or_above=2.17)
+
+    with caplog.at_level(logging.WARNING):
+        position = open_trade(execution)
+
+    assert [price for _, price in broker.replaced] == [2.13, 2.17]  # as without snapshots
+    assert position is not None and position.entry.net_price == 2.17
+    assert position.entry.spot is None and position.entry.front is None
+    filled = [o for o in repository.orders if o.status is OrderStatus.FILLED][-1]
+    assert filled.fill_market is not None and filled.fill_market.spot is None
+    assert "snapshot" in caplog.text
+
+
+def test_a_snapshot_is_skipped_when_it_could_pass_the_deadline() -> None:
+    # Deadline 30 s away: the send at 20 s leaves 10 s, more than the 6 s budget; a deadline
+    # 25 s away leaves 5 s after the second send, so that snapshot is skipped.
+    execution, _, repository = service(fill_on_check=None)
+
+    open_trade(execution, deadline_minutes=25 / 60)
+
+    spots = [o.priced_from.spot for o in sends(repository) if o.priced_from]
+    assert spots == [101.0, None]
+
+
+def test_a_legged_exit_skips_the_front_fill_snapshot_the_back_sale_records_both() -> None:
+    # The back sale goes out right after the front fills: no snapshot may delay it. Its own
+    # send snapshot, a moment later, records both legs and the spot.
+    execution, broker, repository = service(reject_calendar_closes=True)
+    holding_the_calendar(broker)
+
+    closed, _ = close_trade(execution)
+
+    front_fill = [o for o in repository.orders if o.leg is SpreadLeg.FRONT and o.filled_quantity]
+    assert front_fill[-1].fill_market is None
+    back_sent = next(o for o in sends(repository) if o.leg is SpreadLeg.BACK)
+    assert back_sent.priced_from is not None
+    assert back_sent.priced_from.front is not None and back_sent.priced_from.spot == 101.0
+    assert closed is not None and closed.exit is not None and closed.exit.spot == 101.0
+
+
+def test_an_adopted_fill_keeps_the_brokers_leg_prices_and_no_market() -> None:
+    execution, _, _ = service()
+    found = OrderTicket(
+        "o9",
+        f"{CID}-x",
+        SPREAD,
+        OrderIntent.OPEN,
+        3,
+        2.10,
+        OrderStatus.FILLED,
+        START,
+        3,
+        2.10,
+        front_fill_price=1.05,
+        back_fill_price=3.15,
+        position_id="adopted",
+    )
+
+    position = execution.adopt(found, EXIT_AT)
+
+    assert position is not None
+    assert (position.entry.front_fill_price, position.entry.back_fill_price) == (1.05, 3.15)
+    assert position.entry.spot is None and position.entry.front is None
+
+
+def test_a_position_keeps_the_signal_it_was_opened_for() -> None:
+    execution, _, _ = service()
+
+    position = execution.open(
+        SPREAD, 3, CID, START + timedelta(minutes=10), EXIT_AT, signal_id="sig-1"
+    )
+
+    assert position is not None and position.entry_signal_id == "sig-1"

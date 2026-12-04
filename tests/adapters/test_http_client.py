@@ -177,3 +177,22 @@ def test_an_error_keeps_the_status_and_body() -> None:
 
     assert error.value.status == 422
     assert "unique" in error.value.body
+
+
+class EmptyLimiter:
+    def acquire(self) -> None:
+        raise AssertionError("a client that must not wait never blocks on the limiter")
+
+    def try_acquire(self) -> bool:
+        return False
+
+
+def test_a_client_that_must_not_wait_skips_the_call_when_out_of_tokens() -> None:
+    transport = FakeTransport(lambda _: response(200, {}))
+    client = RequestsJsonHttpClient(
+        session_on(transport), 2.0, 0, 1.0, limiter=EmptyLimiter(), wait_for_limit=False
+    )
+
+    with pytest.raises(HttpRequestError, match="rate limit"):
+        client.get(URL)
+    assert transport.seen == []

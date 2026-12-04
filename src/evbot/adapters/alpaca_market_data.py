@@ -64,6 +64,14 @@ class AlpacaMarketData:
         except (KeyError, TypeError, ValueError, AttributeError) as error:
             raise MarketDataError(f"{symbol}: unexpected Alpaca format: {error!r}") from error
 
+    def get_spot(self, symbol: str) -> tuple[float, datetime | None]:
+        try:
+            return self._spot(symbol)
+        except HttpRequestError as error:
+            raise MarketDataError(f"{symbol}: spot: {error}") from error
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise MarketDataError(f"{symbol}: spot: unexpected format: {error!r}") from error
+
     def get_leg_quotes(
         self, contracts: Sequence[OptionContract]
     ) -> Mapping[OptionContract, OptionQuote]:

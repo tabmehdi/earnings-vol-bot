@@ -159,13 +159,19 @@ class AlpacaBroker:
     def _ticket(self, order: Any, spread: CalendarSpread) -> OrderTicket:
         try:
             leg: SpreadLeg | None = None
+            leg_prices: tuple[float | None, float | None] = (None, None)
             if order.get("legs"):
                 legs = [(_contract(row["symbol"]), row) for row in order["legs"]]
                 # The earlier expiry is the front leg, whatever order Alpaca lists them in.
-                (front, intent_row), (back, _) = sorted(legs, key=lambda pair: pair[0].expiry)
+                (front, intent_row), (back, back_row) = sorted(
+                    legs, key=lambda pair: pair[0].expiry
+                )
                 spread = CalendarSpread(Leg(front, Side.SELL), Leg(back, Side.BUY))
+                leg_prices = (_price(intent_row), _price(back_row))
             else:
                 leg, intent_row = _which_leg(_contract(order["symbol"]), spread), order
+                own = _price(order)
+                leg_prices = (own, None) if leg is SpreadLeg.FRONT else (None, own)
             intent = (
                 OrderIntent.OPEN
                 if intent_row["position_intent"].endswith("open")
@@ -192,6 +198,8 @@ class AlpacaBroker:
                 fill_price if fill_price is not None or not filled else limit,
                 leg,
                 broker_filled_at=_time(order.get("filled_at")),
+                front_fill_price=leg_prices[0],
+                back_fill_price=leg_prices[1],
             )
         except (KeyError, TypeError, ValueError, IndexError) as error:
             raise BrokerError(f"unexpected Alpaca order format: {error!r}") from error
@@ -238,6 +246,12 @@ def order_body(
         "client_order_id": client_order_id,
         "legs": legs,
     }
+
+
+def _price(row: Any) -> float | None:
+    """A fill price, positive (Alpaca signs credits), or None when nothing filled."""
+    value = row.get("filled_avg_price")
+    return None if value in (None, "") else abs(float(value))
 
 
 def _filled_quantity(order: Any) -> int:

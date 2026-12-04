@@ -7,7 +7,9 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from evbot.app.execution import ExecutionService
+from evbot.app.market_snapshot import MarketSnapshots
 from evbot.app.scanner import SPREAD_LOCKED, Scanner
+from evbot.app.session_report import count_day
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.app.trading_bot import SessionSettings, TradingBot
 from evbot.domain.events import EarningsEvent, ReportTiming
@@ -154,7 +156,17 @@ def harness(
         fallback_rate=0.045,
     )
     pricing = MidWalkPolicy(steps=5, step_seconds=20, entry_cap_fraction=0.5)
-    execution = ExecutionService(broker, market, pricing, repository, clock, 0.05, 5, 2.5)
+    execution = ExecutionService(
+        broker,
+        market,
+        pricing,
+        repository,
+        clock,
+        0.05,
+        5,
+        2.5,
+        MarketSnapshots(FakeMarketData({"AAPL": SNAPSHOT}, {"AAPL": HISTORY}), clock, 6.0),
+    )
     bot = TradingBot(
         clock,
         calendar,
@@ -1137,3 +1149,47 @@ def test_an_exit_walk_started_before_the_cutoff_stops_at_close_minus_5() -> None
     sends = [o.submitted_at for o in h.repository.orders if o.status is OrderStatus.PENDING]
     assert sends == [at(THU, 15, 53), at(THU, 15, 54)]
     assert all(moment < at(THU, 15, 55) for moment in sends)
+
+
+# The data a trade keeps: its signal, and the day's counts
+
+
+def test_a_position_records_the_re_check_signal_that_led_to_it() -> None:
+    h = harness()
+
+    h.bot.run_session()
+
+    (position,) = h.repository.open_positions()
+    last_recheck = h.repository.scans[-1]
+    assert last_recheck.kind is ScanKind.RECHECK
+    assert position.entry_signal_id == last_recheck.signals[0].signal_id != ""
+
+
+def test_a_natural_entry_records_its_signal_too() -> None:
+    _, natural = entry_prices()
+    h = harness(fill_at_or_above=natural)
+
+    h.bot.run_session()
+
+    (position,) = h.repository.open_positions()
+    assert position.entry_signal_id == h.repository.scans[-1].signals[0].signal_id
+
+
+def test_the_day_is_counted_from_what_was_saved() -> None:
+    h = harness(fill_on_check=None)  # the walk and the natural attempt, never filled
+
+    h.bot.run_session()
+
+    counts = count_day(h.repository, THU)
+    assert (counts.scans, counts.candidates) == (3, 1)  # scheduled + 2 re-checks; AAPL
+    assert counts.orders_sent == 6  # 5 walk sends + 1 natural
+    assert counts.fills == 0
+
+
+def test_a_filled_entry_counts_one_send_and_one_fill() -> None:
+    h = harness()
+
+    h.bot.run_session()
+
+    counts = count_day(h.repository, THU)
+    assert (counts.orders_sent, counts.fills) == (1, 1)

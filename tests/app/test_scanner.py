@@ -432,3 +432,31 @@ def test_only_scheduled_scans_set_locks() -> None:
     locks = spread_locks((scheduled, recheck, preview))
 
     assert locks == {"AAPL": SpreadLock(aapl_calendar(100.0), EARLY)}
+
+
+# Ids, chain pointers and the earnings list
+
+
+def test_every_signal_gets_its_own_id_and_its_chain_time() -> None:
+    record, _, _ = run((AAPL, NOPE))
+
+    ids = [s.signal_id for s in record.signals]
+    assert all(ids) and len(set(ids)) == 2
+    by_symbol = {s.event.symbol: s for s in record.signals}
+    assert by_symbol["AAPL"].chain_as_of == SNAPSHOT.chain.as_of
+    assert by_symbol["NOPE"].chain_as_of is None  # a data failure has no chain
+
+
+def test_the_full_earnings_list_is_saved_when_reports_are_found() -> None:
+    events = (
+        event("FRI_AMC", FRIDAY, ReportTiming.AMC),
+        event("MON_BMO", MONDAY, ReportTiming.BMO),
+        event("MON_AMC", MONDAY, ReportTiming.AMC),  # not selected, still saved
+    )
+    scanner, _, repository = scanner_for(events, now=FRIDAY_AFTERNOON)
+
+    scanner.find_reports()
+
+    ((seen_on, saved),) = repository.earnings
+    assert seen_on == FRIDAY
+    assert set(saved) == set(events)

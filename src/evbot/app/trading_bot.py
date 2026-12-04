@@ -87,6 +87,14 @@ class TradingBot:
         self._wait_until(entry_at)
         self._enter(record, cutoff)
 
+    def equity(self) -> float | None:
+        """The account's equity now, for the session record; None if the broker cannot say."""
+        try:
+            return self.broker.account_equity()
+        except PortError as error:
+            logger.warning("could not read equity: %s", error)
+            return None
+
     # Exits
 
     def _exit_due_positions(self, until: datetime, cutoff: datetime) -> None:
@@ -280,10 +288,11 @@ class TradingBot:
                 deadline=cutoff,
                 exit_at=window.exit_at,
                 spread_cost=decision.spread_cost,
+                signal_id=signal.signal_id,
             )
             if position is None:
                 position = self._open_at_natural(
-                    spread, client_order_id, cutoff, window.exit_at, equity
+                    spread, client_order_id, cutoff, window.exit_at, equity, signal.signal_id
                 )
         except PortError as error:
             logger.error("%s: entry failed: %s", symbol, error)
@@ -306,6 +315,7 @@ class TradingBot:
         cutoff: datetime,
         exit_at: datetime,
         equity: float,
+        signal_id: str,
     ) -> Position | None:
         """One last entry order at the current natural debit, after the walk did not fill.
 
@@ -361,6 +371,7 @@ class TradingBot:
             position_id=entry_id,
             max_price=natural,  # the price the risk check approved, never more
             spread_cost=decision.spread_cost,
+            signal_id=signal_id,
         )
 
     # Reconciliation

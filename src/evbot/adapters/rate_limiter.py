@@ -6,6 +6,10 @@ from typing import Protocol
 class RateLimiter(Protocol):
     def acquire(self) -> None: ...
 
+    def try_acquire(self) -> bool:
+        """Takes a token if one is there; never waits."""
+        ...
+
 
 class TokenBucket:
     """Blocks just long enough to hold requests to a steady rate.
@@ -30,11 +34,21 @@ class TokenBucket:
         self._sleep = sleep
         self._updated_at = monotonic()
 
-    def acquire(self) -> None:
+    def try_acquire(self) -> bool:
+        self._refill()
+        if self._tokens >= 1:
+            self._tokens -= 1
+            return True
+        return False
+
+    def _refill(self) -> None:
         now = self._monotonic()
         elapsed = now - self._updated_at
         self._tokens = min(self._capacity, self._tokens + elapsed * self._tokens_per_second)
         self._updated_at = now
+
+    def acquire(self) -> None:
+        self._refill()
         if self._tokens >= 1:
             self._tokens -= 1
             return

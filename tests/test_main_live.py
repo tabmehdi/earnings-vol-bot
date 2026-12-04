@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -8,13 +9,13 @@ import pytest
 from evbot import main_live
 from evbot.app.quote_audit import (
     AuditReport,
-    CalendarPrint,
     ContractAudit,
     RecordedQuote,
     SignalAudit,
 )
 from evbot.app.scanner import ScanUniverse
 from evbot.config import StrategyConfig, load_config
+from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.options import OptionContract, OptionRight, OptionTrade
 from evbot.domain.scans import ScanKind, ScanRecord
@@ -252,6 +253,9 @@ class StubBot:
         if self.fail:
             raise RuntimeError("session boom")
 
+    def equity(self) -> float | None:
+        return 100_000.0
+
 
 def run_session_command(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bot: StubBot | Exception
@@ -345,7 +349,7 @@ def audited_report() -> AuditReport:
         front_audit,
         back_audit,
         (("scheduled 15:25:05", 1.80),),
-        (CalendarPrint(at, 3, 4.45, 5.95),),
+        (CalendarPrint(spread, at, 3, 4.45, 5.95),),
     )
     start = datetime(2026, 11, 23, 15, 15, tzinfo=NEW_YORK)
     return AuditReport(date(2026, 11, 23), start, start + timedelta(minutes=40), (signal_audit,))
@@ -396,3 +400,56 @@ def test_quote_audit_prints_the_report_and_never_builds_a_broker(
         datetime(2026, 11, 23, 15, 55, tzinfo=NEW_YORK),
     )
     assert options == {"symbols": ("BBY", "DKS")}
+
+
+# One sessions line per run, whatever happens
+
+
+def session_lines(tmp_path: Path) -> list[dict[str, object]]:
+    path = tmp_path / "trades" / "sessions.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_a_finished_session_writes_its_line(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    run_session_command(monkeypatch, tmp_path, StubBot())
+
+    (line,) = session_lines(tmp_path)
+    assert line["status"] == "finished"
+    assert line["equity"] == 100_000.0
+    assert (line["scans"], line["candidates"], line["orders_sent"], line["fills"]) == (0, 0, 0, 0)
+    assert line["errors"] == 0
+
+
+def test_a_crashed_session_still_writes_its_line(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with pytest.raises(SystemExit):
+        run_session_command(monkeypatch, tmp_path, StubBot(fail=True))
+
+    (line,) = session_lines(tmp_path)
+    assert line["status"] == "failed"
+    assert line["errors"] == 1  # the logged traceback
+
+
+def test_a_configuration_error_writes_its_line(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with pytest.raises(SystemExit):
+        run_session_command(monkeypatch, tmp_path, BrokerError("only trades the paper account"))
+
+    (line,) = session_lines(tmp_path)
+    assert line["status"] == "config_error" and line["equity"] is None
+
+
+def test_a_session_that_finds_another_running_writes_its_line(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    held = ScanLock(tmp_path / "locks" / f"session_{main_live.MarketClock().now():%Y-%m-%d}.lock")
+    held.acquire()
+
+    run_session_command(monkeypatch, tmp_path, StubBot())
+
+    (line,) = session_lines(tmp_path)
+    assert line["status"] == "already_running"

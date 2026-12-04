@@ -76,3 +76,12 @@ def test_a_low_rate_still_allows_one_request_at_once() -> None:
 def test_rejects_a_non_positive_rate() -> None:
     with pytest.raises(ValueError):
         TokenBucket(0)
+
+
+def test_try_acquire_takes_a_token_or_says_no_without_waiting() -> None:
+    limiter, fake = bucket(180)  # capacity 3
+
+    taken = [limiter.try_acquire() for _ in range(4)]
+
+    assert taken == [True, True, True, False]
+    assert fake.waits == []

@@ -1,10 +1,12 @@
-"""Checks the indicative quotes the scans recorded against the trades the market printed."""
+"""Checks the indicative quotes the scans recorded against the trades the market printed;
+saves the calendar prints it finds."""
 
 import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 
+from evbot.domain.audit import CalendarPrint
 from evbot.domain.market_time import NEW_YORK
 from evbot.domain.options import OptionContract, OptionTrade
 from evbot.domain.scans import ScanRecord
@@ -31,21 +33,6 @@ class ContractAudit:
     recorded: tuple[RecordedQuote, ...]
     trades: tuple[OptionTrade, ...] | None
     error: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class CalendarPrint:
-    """A front and a back trade in the same second with the same size: most likely one
-    multi-leg calendar order, so back minus front is the debit it traded at."""
-
-    at: datetime
-    size: int
-    front_price: float
-    back_price: float
-
-    @property
-    def debit(self) -> float:
-        return self.back_price - self.front_price
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,7 +91,7 @@ def summarize(trades: Sequence[OptionTrade]) -> TradeSummary:
 
 @dataclass(frozen=True, slots=True)
 class QuoteAudit:
-    """Reads only: saved scans from the repository and printed trades from the history."""
+    """Reads saved scans and printed trades; writes only the calendar prints it finds."""
 
     repository: TradeRepository
     history: OptionTradeHistory
@@ -167,9 +154,12 @@ class QuoteAudit:
                     front,
                     back,
                     _recorded_debits(scans, spread),
-                    _calendar_prints(front.trades or (), back.trades or ()),
+                    _calendar_prints(spread, front.trades or (), back.trades or ()),
                 )
             )
+        self.repository.save_calendar_prints(
+            day, tuple(printed for audited in audits for printed in audited.prints)
+        )
         return AuditReport(day, start, end, tuple(audits))
 
 
@@ -214,7 +204,7 @@ def _recorded_debits(
 
 
 def _calendar_prints(
-    front: Sequence[OptionTrade], back: Sequence[OptionTrade]
+    spread: CalendarSpread, front: Sequence[OptionTrade], back: Sequence[OptionTrade]
 ) -> tuple[CalendarPrint, ...]:
     """Each front trade pairs with the first unused back trade of the same second and size."""
     unused = list(back)
@@ -233,7 +223,7 @@ def _calendar_prints(
             unused.remove(match)
             prints.append(
                 CalendarPrint(
-                    front_trade.traded_at, front_trade.size, front_trade.price, match.price
+                    spread, front_trade.traded_at, front_trade.size, front_trade.price, match.price
                 )
             )
     return tuple(prints)

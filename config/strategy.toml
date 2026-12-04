@@ -50,6 +50,10 @@ alpaca_requests_per_minute = 180   # the free plan allows 200
 nasdaq_requests_per_minute = 30
 fred_url = "https://api.stlouisfed.org/fred/series/observations"
 fred_series = "DGS3MO"           # 3-month Treasury constant maturity, in percent
+# Market snapshots for the records (best effort): a short timeout, no retries, and a
+# rate budget of their own, never waited for (180 + 15 stays under Alpaca's 200/min).
+snapshot_timeout_seconds = 2.0
+snapshot_requests_per_minute = 15
 fred_requests_per_minute = 30    # FRED allows 120; a scan makes one request
 
 [execution]

@@ -170,7 +170,7 @@ def test_a_front_and_back_print_in_the_same_second_and_size_is_a_calendar_print(
     (bby,) = auditor.audit(DAY, START, END).signals
 
     (calendar,) = bby.prints  # 15:50:02 has sizes 1 and 2: not matched
-    assert calendar.at == at(15, 48, 46)
+    assert calendar.traded_at == at(15, 48, 46)
     assert calendar.size == 3
     assert calendar.debit == pytest.approx(5.95 - 4.45)
 
@@ -209,3 +209,15 @@ def test_a_contract_shared_by_two_signals_is_fetched_once() -> None:
 
     assert len(report.signals) == 2
     assert [c for c, _, _ in history.asked].count(BBY_FRONT) == 1
+
+
+def test_the_calendar_prints_are_saved_for_the_day() -> None:
+    auditor, _ = audit(scan(ScanKind.SCHEDULED, at(15, 25, 5), BBY_SCHEDULED))
+
+    auditor.audit(DAY, START, END)
+
+    ((day, saved),) = auditor.repository.calendar_prints  # type: ignore[attr-defined]
+    assert day == DAY
+    (printed,) = saved
+    assert (printed.spread, printed.traded_at, printed.size) == (BBY, at(15, 48, 46), 3)
+    assert printed.debit == pytest.approx(5.95 - 4.45)

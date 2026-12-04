@@ -32,6 +32,18 @@ DONE = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
+class MarketSnapshot:
+    """Both legs and the underlying at one moment, for the records (taken best effort: any
+    part may be None). fetched_at is our clock when the snapshot was taken."""
+
+    front: LegPrices | None
+    back: LegPrices | None
+    spot: float | None
+    spot_at: datetime | None
+    fetched_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class OrderPricing:
     """What one attempt's limit was computed from, so a missed fill can be explained later.
 
@@ -50,6 +62,8 @@ class OrderPricing:
     fetched_at: datetime
     front: LegPrices | None
     back: LegPrices | None
+    spot: float | None = None  # the underlying, taken right after the send
+    spot_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +89,9 @@ class OrderTicket:
     priced_from: OrderPricing | None = None  # set by us, never by the broker
     broker_filled_at: datetime | None = None  # the broker's own fill time
     position_id: str = ""  # set by us: the position this order opens or closes
+    fill_market: MarketSnapshot | None = None  # set by us when a fill is seen
+    front_fill_price: float | None = None  # the broker's per-leg fill prices
+    back_fill_price: float | None = None
 
     def __post_init__(self) -> None:
         if self.submitted_at.utcoffset() is None:

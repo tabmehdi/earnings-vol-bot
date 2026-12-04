@@ -2,6 +2,7 @@ import logging
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from uuid import uuid4
 
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.domain.events import EarningsEvent, ReportTiming
@@ -91,14 +92,19 @@ class Scanner:
     rates: RiskFreeRateProvider | None = None
 
     def find_reports(self) -> ScanUniverse:
+        """Today's and next session's reports; every one is saved, selected or not."""
         today = self.clock.now().date()
         next_session = self.trading_calendar.next_session(today)
-        return ScanUniverse(
+        universe = ScanUniverse(
             today,
             next_session,
             self.earnings.events_on(today),
             self.earnings.events_on(next_session),
         )
+        self.repository.save_earnings(
+            today, (*universe.today_events, *universe.next_session_events)
+        )
+        return universe
 
     def universe_for(self, tickers: Sequence[str]) -> ScanUniverse:
         """Scans chosen tickers as if they report before the open next session."""
@@ -191,7 +197,15 @@ class Scanner:
     def _data_failure(self, event: EarningsEvent, detail: str) -> Signal:
         logger.warning("%s", detail)
         reason = FilterResult(MARKET_DATA, False, None, None, detail=detail)
-        return Signal(event, self.clock.now(), None, (reason,), Verdict.AVOID, spread=None)
+        return Signal(
+            event,
+            self.clock.now(),
+            None,
+            (reason,),
+            Verdict.AVOID,
+            spread=None,
+            signal_id=str(uuid4()),
+        )
 
     def _signal(
         self,
@@ -224,7 +238,12 @@ class Scanner:
         if lock is not None:
             detail = f"locked from the scheduled scan at {lock.scanned_at.isoformat()}"
             notes += (FilterResult(SPREAD_LOCKED, True, None, None, detail=detail),)
-        return replace(signal, filters=(*signal.filters, *notes))
+        return replace(
+            signal,
+            filters=(*signal.filters, *notes),
+            signal_id=str(uuid4()),
+            chain_as_of=snapshot.chain.as_of,
+        )
 
     def _entry_deadline(self, events: Sequence[EarningsEvent]) -> datetime | None:
         entries = []

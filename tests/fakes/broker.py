@@ -47,6 +47,7 @@ class FakeBroker:
     submit_never_lands: bool = False
     replace_fills_old: bool = False
     refused_replaces: int = 0
+    leg_fill_prices: tuple[float, float] | None = None  # (front, back) the broker reports
     lookups: int = 0
     held: dict[OptionContract, int] = field(default_factory=lambda: defaultdict(int))
     orders: dict[str, OrderTicket] = field(default_factory=dict)
@@ -201,6 +202,8 @@ class FakeBroker:
             filled_quantity=quantity,
             fill_price=ticket.limit_price,
             broker_filled_at=self.reported_fill_time,
+            front_fill_price=self.leg_fill_prices[0] if self.leg_fill_prices else None,
+            back_fill_price=self.leg_fill_prices[1] if self.leg_fill_prices else None,
         )
         self.orders[ticket.order_id] = filled
         sign = 1 if ticket.intent is OrderIntent.OPEN else -1

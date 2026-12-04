@@ -1,5 +1,5 @@
 from collections.abc import Mapping, Sequence
-from datetime import date
+from datetime import date, datetime
 from typing import Protocol
 
 from evbot.domain.options import OptionContract, OptionQuote
@@ -21,6 +21,10 @@ class MarketDataProvider(Protocol):
     ) -> Mapping[OptionContract, OptionQuote]:
         """Fresh quotes for a few contracts, for pricing an order. Every contract is
         present, or MarketDataError is raised."""
+        ...
+
+    def get_spot(self, symbol: str) -> tuple[float, datetime | None]:
+        """The underlying's price now and its quote time. Raises MarketDataError."""
         ...
 
     def get_history(self, symbol: str, end: date, bars: int) -> PriceHistory:

@@ -1,13 +1,16 @@
 import json
 import os
+from collections.abc import Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.market_time import NEW_YORK
 from evbot.domain.options import OptionContract, OptionRight
 from evbot.domain.orders import (
+    MarketSnapshot,
     OrderIntent,
     OrderPricing,
     OrderStatus,
@@ -15,6 +18,7 @@ from evbot.domain.orders import (
     SpreadLeg,
 )
 from evbot.domain.scans import ScanKind, ScanRecord
+from evbot.domain.sessions import SessionRecord
 from evbot.domain.signals import (
     FilterResult,
     LegPrices,
@@ -75,6 +79,64 @@ class JsonlTradeRepository:
             )
         except ValueError as error:
             raise RepositoryError(f"unexpected order log name in {folder}: {error!r}") from error
+
+    def save_earnings(self, seen_on: date, events: Sequence[EarningsEvent]) -> None:
+        rows = [
+            {"report_date": e.report_date.isoformat(), "symbol": e.symbol, "timing": e.timing.value}
+            for e in events
+        ]
+        self._replace_lines(self._root / "earnings" / f"seen={seen_on.isoformat()}.jsonl", rows)
+
+    def save_calendar_prints(self, day: date, prints: Sequence[CalendarPrint]) -> None:
+        rows = [
+            {
+                "symbol": p.spread.underlying,
+                "front_expiry": p.spread.front.contract.expiry.isoformat(),
+                "back_expiry": p.spread.back.contract.expiry.isoformat(),
+                "strike": p.spread.strike,
+                "right": p.spread.front.contract.right.value,
+                "traded_at": p.traded_at.isoformat(),
+                "size": p.size,
+                "front_price": p.front_price,
+                "back_price": p.back_price,
+                "debit": p.debit,
+            }
+            for p in prints
+        ]
+        path = self._root / "calendar_prints" / f"date={day.isoformat()}.jsonl"
+        self._replace_lines(path, rows)
+
+    def save_session(self, record: SessionRecord) -> None:
+        row = {
+            "date": record.day.isoformat(),
+            "started_at": record.started_at.isoformat(),
+            "finished_at": record.finished_at.isoformat(),
+            "status": record.status,
+            "equity": record.equity,
+            "scans": record.scans,
+            "candidates": record.candidates,
+            "orders_sent": record.orders_sent,
+            "fills": record.fills,
+            "errors": record.errors,
+        }
+        path = self._trades / "sessions.jsonl"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as log:
+                log.write(json.dumps(row) + "\n")
+        except OSError as error:
+            raise RepositoryError(f"cannot write {path}: {error!r}") from error
+
+    @staticmethod
+    def _replace_lines(path: Path, rows: Sequence[dict[str, Any]]) -> None:
+        """The whole file at once, so a re-run of the same day replaces it."""
+        temporary = path.with_suffix(".tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text("".join(json.dumps(row) + "\n" for row in rows), "utf-8")
+            os.replace(temporary, path)
+        except OSError as error:
+            raise RepositoryError(f"cannot write {path}: {error!r}") from error
 
     def save_position(self, position: Position) -> None:
         if not position.position_id:
@@ -180,6 +242,8 @@ class JsonlTradeRepository:
                 for r in signal.filters
             ],
             "spread": cls._spread_fields(signal.spread),
+            "signal_id": signal.signal_id,
+            "chain_as_of": _time_text(signal.chain_as_of),
         }
 
     @staticmethod
@@ -225,6 +289,8 @@ class JsonlTradeRepository:
             Verdict(line["verdict"]),
             spread,
             _prices(line.get("prices")),
+            line.get("signal_id", ""),  # both absent in lines written before ids
+            _time(line.get("chain_as_of")),
         )
 
 
@@ -318,7 +384,34 @@ def _order_fields(ticket: OrderTicket) -> dict[str, Any]:
         "priced_from": _pricing_fields(ticket.priced_from),
         "broker_filled_at": _time_text(ticket.broker_filled_at),
         "position_id": ticket.position_id,
+        "fill_market": _snapshot_fields(ticket.fill_market),
+        "front_fill_price": ticket.front_fill_price,
+        "back_fill_price": ticket.back_fill_price,
     }
+
+
+def _snapshot_fields(snapshot: MarketSnapshot | None) -> dict[str, Any] | None:
+    if snapshot is None:
+        return None
+    return {
+        "front": _leg_fields(snapshot.front),
+        "back": _leg_fields(snapshot.back),
+        "spot": snapshot.spot,
+        "spot_at": _time_text(snapshot.spot_at),
+        "fetched_at": snapshot.fetched_at.isoformat(),
+    }
+
+
+def _snapshot(fields: dict[str, Any] | None) -> MarketSnapshot | None:
+    if fields is None:
+        return None
+    return MarketSnapshot(
+        _leg_prices(fields["front"]),
+        _leg_prices(fields["back"]),
+        fields["spot"],
+        _time(fields["spot_at"]),
+        datetime.fromisoformat(fields["fetched_at"]),
+    )
 
 
 def _pricing_fields(pricing: OrderPricing | None) -> dict[str, Any] | None:
@@ -332,6 +425,8 @@ def _pricing_fields(pricing: OrderPricing | None) -> dict[str, Any] | None:
         "fetched_at": pricing.fetched_at.isoformat(),
         "front": _leg_fields(pricing.front),
         "back": _leg_fields(pricing.back),
+        "spot": pricing.spot,
+        "spot_at": _time_text(pricing.spot_at),
     }
 
 
@@ -347,6 +442,8 @@ def _pricing(fields: dict[str, Any] | None) -> OrderPricing | None:
         datetime.fromisoformat(fields["fetched_at"]),
         _leg_prices(fields["front"]),
         _leg_prices(fields["back"]),
+        fields.get("spot"),  # absent before spots were recorded
+        _time(fields.get("spot_at")),
     )
 
 
@@ -367,6 +464,10 @@ def _order(fields: dict[str, Any]) -> OrderTicket:
         _pricing(fields.get("priced_from")),
         _time(fields.get("broker_filled_at")),
         fields.get("position_id", ""),  # absent before write-ahead records
+        # The three below are absent in records written before fills kept their market.
+        _snapshot(fields.get("fill_market")),
+        fields.get("front_fill_price"),
+        fields.get("back_fill_price"),
     )
 
 
@@ -380,6 +481,9 @@ def _fill_fields(fill: Fill | None) -> dict[str, Any] | None:
         "front": _leg_fields(fill.front),
         "back": _leg_fields(fill.back),
         "order_id": fill.order_id,
+        "spot": fill.spot,
+        "front_fill_price": fill.front_fill_price,
+        "back_fill_price": fill.back_fill_price,
     }
 
 
@@ -393,6 +497,9 @@ def _fill(fields: dict[str, Any] | None) -> Fill | None:
         _leg_prices(fields["front"]),
         _leg_prices(fields["back"]),
         fields.get("order_id", ""),  # absent before fills carried their order
+        fields.get("spot"),  # these three: absent before fills kept their market
+        fields.get("front_fill_price"),
+        fields.get("back_fill_price"),
     )
 
 
@@ -407,6 +514,7 @@ def _position_fields(position: Position) -> dict[str, Any]:
         "exit_failed": position.exit_failed,
         "front_closed": _fill_fields(position.front_closed),
         "spread_cost": _spread_cost_fields(position.spread_cost),
+        "entry_signal_id": position.entry_signal_id,
     }
 
 
@@ -434,4 +542,5 @@ def _position(fields: dict[str, Any]) -> Position:
         fields["exit_failed"],
         _fill(fields.get("front_closed")),  # absent in files written before legged exits
         _spread_cost(fields.get("spread_cost")),  # absent before spread-cost estimates
+        fields.get("entry_signal_id", ""),  # absent before positions kept their signal
     )

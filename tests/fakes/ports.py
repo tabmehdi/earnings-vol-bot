@@ -3,11 +3,13 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent
 from evbot.domain.options import OptionContract, OptionQuote
 from evbot.domain.orders import OrderTicket
 from evbot.domain.prices import PriceHistory
 from evbot.domain.scans import ScanRecord
+from evbot.domain.sessions import SessionRecord
 from evbot.domain.snapshots import ChainSnapshot, DataFeeds
 from evbot.domain.trades import Position
 from evbot.ports.errors import (
@@ -62,6 +64,13 @@ class FakeMarketData:
     screen_fails: bool = False
     asked: list[str] = field(default_factory=list)
     leg_quotes: dict[OptionContract, OptionQuote] = field(default_factory=dict)
+    spot: float = 101.0
+    spot_fails: bool = False
+
+    def get_spot(self, symbol: str) -> tuple[float, datetime | None]:
+        if self.spot_fails:
+            raise MarketDataError(f"{symbol}: no spot")
+        return self.spot, None
 
     def get_leg_quotes(
         self, contracts: Sequence[OptionContract]
@@ -150,12 +159,24 @@ class InMemoryTradeRepository:
     scans: list[ScanRecord] = field(default_factory=list)
     orders: list[OrderTicket] = field(default_factory=list)
     positions: dict[str, Position] = field(default_factory=dict)
+    earnings: list[tuple[date, tuple[EarningsEvent, ...]]] = field(default_factory=list)
+    calendar_prints: list[tuple[date, tuple[CalendarPrint, ...]]] = field(default_factory=list)
+    sessions: list[SessionRecord] = field(default_factory=list)
 
     def save_order(self, ticket: OrderTicket) -> None:
         self.orders.append(ticket)
 
     def orders_on(self, day: date) -> tuple[OrderTicket, ...]:
         return tuple(o for o in self.orders if o.submitted_at.astimezone(NEW_YORK).date() == day)
+
+    def save_earnings(self, seen_on: date, events: Sequence[EarningsEvent]) -> None:
+        self.earnings.append((seen_on, tuple(events)))
+
+    def save_calendar_prints(self, day: date, prints: Sequence[CalendarPrint]) -> None:
+        self.calendar_prints.append((day, tuple(prints)))
+
+    def save_session(self, record: SessionRecord) -> None:
+        self.sessions.append(record)
 
     def order_days(self) -> tuple[date, ...]:
         return tuple(sorted({o.submitted_at.astimezone(NEW_YORK).date() for o in self.orders}))

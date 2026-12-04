@@ -67,6 +67,8 @@ max_quote_drift_pct = 0.05     # log (only) when a walk's mid moves this far fro
 # While paper trading, the spread-cost check only logs: indicative quotes are far
 # wider than the market on mid-size names (ADR 0007). Recalibrate from paper fills.
 enforce_spread_cost = false
+min_debit = 0.50               # mid debit per spread; below it a calendar is not opened
+enforce_min_debit = true
 
 [storage]
 snapshot_dir = "data/snapshots"

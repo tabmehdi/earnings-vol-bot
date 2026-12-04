@@ -4,12 +4,22 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from evbot.app.scanner import MARKET_DATA, QUOTE_FRESHNESS, Scanner, ScanUniverse
+from evbot.app.scanner import (
+    MARKET_DATA,
+    QUOTE_FRESHNESS,
+    SPREAD_LOCKED,
+    Scanner,
+    ScanUniverse,
+    SpreadLock,
+    spread_locks,
+)
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.domain.events import EarningsEvent, ReportTiming
+from evbot.domain.options import OptionContract, OptionRight
 from evbot.domain.scans import ScanKind, ScanRecord
-from evbot.domain.signals import Verdict
+from evbot.domain.signals import Signal, SignalMetrics, Verdict
 from evbot.domain.snapshots import ChainSnapshot, DataFeeds
+from evbot.domain.spreads import CalendarSpread, Leg, Side
 from tests.fakes.ports import (
     FailingRiskFreeRate,
     FakeEarningsCalendar,
@@ -370,3 +380,89 @@ def test_a_screening_failure_falls_back_to_scanning_every_ticker(
     assert market.asked == ["AAPL", "NOPE"]
     assert record.signals[0].verdict is Verdict.RECOMMENDED
     assert "contract screening is down" in caplog.text
+
+
+# Re-checks on locked contracts
+
+
+def test_a_recheck_prices_the_locked_contracts_and_records_where_they_came_from() -> None:
+    # The fresh chain's spot (100) would select the 100 strike; the lock says 105.
+    front = OptionContract("AAPL", FRONT, 105.0, OptionRight.CALL)
+    back = OptionContract("AAPL", date(2026, 12, 18), 105.0, OptionRight.CALL)
+    locked = CalendarSpread(Leg(front, Side.SELL), Leg(back, Side.BUY))
+    scanned_at = datetime(2026, 11, 19, 12, 25, 7, tzinfo=NEW_YORK)
+    scanner, _, repository = scanner_for((AAPL,))
+
+    record = scanner.recheck((AAPL,), {"AAPL": SpreadLock(locked, scanned_at)})
+
+    (signal,) = record.signals
+    assert record.kind is ScanKind.RECHECK
+    assert signal.spread == locked
+    (lock,) = [r for r in signal.filters if r.name == SPREAD_LOCKED]
+    assert lock.passed
+    assert lock.detail == "locked from the scheduled scan at 2026-11-19T12:25:07-05:00"
+    assert repository.scans == [record]
+
+
+def test_a_recheck_without_a_lock_for_a_symbol_is_refused() -> None:
+    scanner, _, _ = scanner_for((AAPL,))
+
+    with pytest.raises(ValueError, match="AAPL"):
+        scanner.recheck((AAPL,), {})
+
+
+# Which spread each symbol is locked to: the latest scheduled scan decides
+
+METRICS = SignalMetrics(avg_volume_30d=2_000_000, iv30_rv30=1.6, term_slope=-0.01)
+
+
+def aapl_calendar(strike: float) -> CalendarSpread:
+    return CalendarSpread(
+        Leg(OptionContract("AAPL", FRONT, strike, OptionRight.CALL), Side.SELL),
+        Leg(OptionContract("AAPL", date(2026, 12, 18), strike, OptionRight.CALL), Side.BUY),
+    )
+
+
+def scan_with(
+    kind: ScanKind, started: datetime, verdict: Verdict, strike: float | None
+) -> ScanRecord:
+    spread = None if strike is None else aapl_calendar(strike)
+    signal = Signal(AAPL, started, METRICS, (), verdict, spread)
+    return ScanRecord(kind, started, started + timedelta(seconds=30), (signal,))
+
+
+EARLY = datetime(2026, 11, 19, 15, 25, tzinfo=NEW_YORK)
+LATE = datetime(2026, 11, 19, 15, 31, tzinfo=NEW_YORK)
+
+
+def test_the_latest_scheduled_scan_sets_the_lock_whatever_the_order_given() -> None:
+    earlier = scan_with(ScanKind.SCHEDULED, EARLY, Verdict.RECOMMENDED, 100.0)
+    later = scan_with(ScanKind.SCHEDULED, LATE, Verdict.RECOMMENDED, 105.0)
+
+    locks = spread_locks((later, earlier))
+
+    assert locks == {"AAPL": SpreadLock(aapl_calendar(105.0), LATE)}
+
+
+def test_a_later_scan_that_no_longer_recommends_a_symbol_drops_its_lock() -> None:
+    earlier = scan_with(ScanKind.SCHEDULED, EARLY, Verdict.RECOMMENDED, 100.0)
+    later = scan_with(ScanKind.SCHEDULED, LATE, Verdict.CONSIDER, 100.0)
+
+    assert spread_locks((earlier, later)) == {}
+
+
+def test_a_later_scan_without_the_symbol_drops_its_lock() -> None:
+    earlier = scan_with(ScanKind.SCHEDULED, EARLY, Verdict.RECOMMENDED, 100.0)
+    later = ScanRecord(ScanKind.SCHEDULED, LATE, LATE + timedelta(seconds=30), ())
+
+    assert spread_locks((earlier, later)) == {}
+
+
+def test_only_scheduled_scans_set_locks() -> None:
+    scheduled = scan_with(ScanKind.SCHEDULED, EARLY, Verdict.RECOMMENDED, 100.0)
+    recheck = scan_with(ScanKind.RECHECK, LATE, Verdict.RECOMMENDED, 105.0)
+    preview = scan_with(ScanKind.PREVIEW, LATE, Verdict.AVOID, None)
+
+    locks = spread_locks((scheduled, recheck, preview))
+
+    assert locks == {"AAPL": SpreadLock(aapl_calendar(100.0), EARLY)}

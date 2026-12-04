@@ -1,11 +1,12 @@
 import logging
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from evbot.app.execution import ExecutionService
-from evbot.app.scanner import Scanner
+from evbot.app.scanner import Scanner, SpreadLock, spread_locks
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.domain.events import EarningsEvent
 from evbot.domain.options import OptionContract
@@ -172,15 +173,22 @@ class TradingBot:
 
     def _enter(self, record: ScanRecord, cutoff: datetime) -> None:
         held = {p.symbol for p in self.repository.open_positions()}
+        # From the saved scans, so a session restarted after the scan locks the same spreads.
+        day = record.started_at.astimezone(NEW_YORK).date()
+        locks = spread_locks(self.repository.scans_on(day))
         candidates: list[EarningsEvent] = []
         for signal in record.signals:
             if signal.verdict is not Verdict.RECOMMENDED or signal.spread is None:
                 continue
-            if signal.event.symbol in held:
-                logger.info("%s: already held; not opening another", signal.event.symbol)
+            symbol = signal.event.symbol
+            if symbol in held:
+                logger.info("%s: already held; not opening another", symbol)
+                continue
+            if symbol not in locks:
+                logger.warning("%s: no saved scheduled scan with its spread; not entering", symbol)
                 continue
             candidates.append(signal.event)
-        latest = self._recheck(candidates, cutoff)
+        latest = self._recheck(candidates, locks, cutoff)
         for event in candidates:
             held_up = latest.get(event.symbol)
             if held_up is None:
@@ -190,8 +198,14 @@ class TradingBot:
                 continue
             self._open(held_up, cutoff)
 
-    def _recheck(self, candidates: list[EarningsEvent], cutoff: datetime) -> dict[str, Signal]:
-        """All candidates together; a symbol stays only if every re-check still recommends it."""
+    def _recheck(
+        self,
+        candidates: list[EarningsEvent],
+        locks: Mapping[str, SpreadLock],
+        cutoff: datetime,
+    ) -> dict[str, Signal]:
+        """All candidates together, on their locked contracts; a symbol stays only if every
+        re-check still recommends it."""
         latest: dict[str, Signal] = {}
         remaining = list(candidates)
         for round_number in range(1, self.settings.recheck_count + 1):
@@ -202,16 +216,22 @@ class TradingBot:
             if self.clock.now() >= cutoff:
                 logger.info("entry cutoff %s reached during re-checks; no orders", cutoff)
                 return {}
-            by_symbol = {s.event.symbol: s for s in self.scanner.recheck(remaining).signals}
+            record = self.scanner.recheck(remaining, locks)
+            by_symbol = {s.event.symbol: s for s in record.signals}
             for event in list(remaining):
                 signal = by_symbol.get(event.symbol)
                 if signal is None or signal.verdict is not Verdict.RECOMMENDED or not signal.spread:
                     verdict = signal.verdict.value if signal else "missing"
+                    why = "; ".join(
+                        f"{r.name}: {r.detail}" if r.detail else r.name
+                        for r in (signal.failed() if signal else ())
+                    )
                     logger.info(
-                        "%s: RECOMMENDED did not hold on re-check %d (%s)",
+                        "%s: RECOMMENDED did not hold on re-check %d (%s%s)",
                         event.symbol,
                         round_number,
                         verdict,
+                        f": {why}" if why else "",
                     )
                     remaining.remove(event)
                     latest.pop(event.symbol, None)
@@ -239,10 +259,10 @@ class TradingBot:
             spread, front, back, size.contracts, self.repository.open_positions(), equity
         )
         if not decision.approved:
-            logger.info("%s: not opened: %s", symbol, decision.reason)
+            logger.info("%s: not opened [%s]: %s", symbol, decision.code, decision.reason)
             return
-        if decision.warning:
-            logger.warning("%s: %s", symbol, decision.warning)
+        for warning in decision.warnings:
+            logger.warning("%s: %s", symbol, warning)
         client_order_id = f"{symbol}-{event.report_date.isoformat()}-open"
         try:
             position = self.execution.open(
@@ -307,10 +327,16 @@ class TradingBot:
             debit=natural,
         )
         if not decision.approved:
-            logger.info("%s: no attempt at the natural %.2f: %s", symbol, natural, decision.reason)
+            logger.info(
+                "%s: no attempt at the natural %.2f [%s]: %s",
+                symbol,
+                natural,
+                decision.code,
+                decision.reason,
+            )
             return None
-        if decision.warning:
-            logger.warning("%s: at the natural: %s", symbol, decision.warning)
+        for warning in decision.warnings:
+            logger.warning("%s: at the natural: %s", symbol, warning)
         logger.info(
             "%s: the walk did not fill; one attempt at the natural %.2f for %d",
             symbol,

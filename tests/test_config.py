@@ -86,3 +86,10 @@ def test_default_config_loads_session_and_execution(monkeypatch: pytest.MonkeyPa
     assert config.execution.max_committed_pct == 0.20
     assert config.execution.walk_steps == 5
     assert config.storage.trades_dir == "data/trades"
+
+
+def test_the_risk_section_has_the_minimum_debit() -> None:
+    risk = load_config().risk
+
+    assert (risk.min_debit, risk.enforce_min_debit) == (0.50, True)
+    assert risk.enforce_spread_cost is False

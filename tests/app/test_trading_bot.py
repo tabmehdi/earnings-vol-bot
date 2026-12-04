@@ -7,13 +7,13 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from evbot.app.execution import ExecutionService
-from evbot.app.scanner import Scanner
+from evbot.app.scanner import SPREAD_LOCKED, Scanner
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.app.trading_bot import SessionSettings, TradingBot
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.options import OptionContract, OptionRight
 from evbot.domain.orders import OrderIntent, OrderStatus, OrderTicket, SpreadLeg
-from evbot.domain.scans import ScanKind
+from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.snapshots import ChainSnapshot, DataFeeds
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position
@@ -85,6 +85,8 @@ RISK = RiskManager(
     max_open_positions=5,
     max_committed_pct=0.20,
     enforce_spread_cost=True,
+    min_debit=0.50,
+    enforce_min_debit=True,
 )
 SNAPSHOT = ChainSnapshot(build_chain(BACKWARDATED), 0, FEEDS)
 
@@ -343,6 +345,215 @@ def test_an_opened_position_records_the_estimated_spread_cost() -> None:
         (front.ask - front.bid) + (back.ask - back.bid)
     )
     assert position.spread_cost.mid_debit == pytest.approx(back.mid - front.mid)
+
+
+# Re-checks on the contracts the scheduled scan picked
+
+MOVED = ChainSnapshot(replace(SNAPSHOT.chain, spot=104.0), 0, FEEDS)  # 105 is now nearest
+
+
+def strikes(signals: Any) -> set[float]:
+    return {s.spread.strike for s in signals if s.spread is not None}
+
+
+def test_a_recheck_keeps_the_scheduled_strike_when_the_spot_moves() -> None:
+    h = harness(market=ChangingMarketData(SNAPSHOT, MOVED))
+
+    h.bot.run_session()
+
+    scheduled, *rechecks = h.repository.scans
+    assert strikes(scheduled.signals) == {100.0}
+    assert [strikes(r.signals) for r in rechecks] == [{100.0}, {100.0}]
+    detail = f"locked from the scheduled scan at {scheduled.started_at.isoformat()}"
+    assert all(
+        any(f.name == SPREAD_LOCKED and f.detail == detail for f in s.filters)
+        for r in rechecks
+        for s in r.signals
+    )
+    assert opens(h)[0].spread.strike == 100.0
+
+
+@dataclass
+class RepricedMarketData:
+    """The scan sees first; every later look (re-checks, then the entry's leg quotes) sees
+    later, where the prices have moved."""
+
+    first: ChainSnapshot
+    later: ChainSnapshot
+    served: int = 0
+
+    def screen(self, symbols: Any) -> dict[str, str]:
+        return {}
+
+    def get_chain(self, symbol: str) -> ChainSnapshot:
+        self.served += 1
+        return self.first if self.served == 1 else self.later
+
+    def get_history(self, symbol: str, end: date, bars: int) -> Any:
+        return HISTORY
+
+    def get_leg_quotes(self, contracts: Any) -> Any:
+        return {c: self.later.chain.quote(c) for c in contracts}
+
+
+def test_a_recheck_and_the_entry_use_the_fresh_prices_of_the_locked_contracts() -> None:
+    # Between the scan and the re-checks the locked back leg gets 0.30 dearer.
+    locked_back = OptionContract("AAPL", date(2026, 12, 18), 100.0, OptionRight.CALL)
+    old = SNAPSHOT.chain.quote(locked_back)
+    dearer = replace(old, bid=old.bid + 0.30, ask=old.ask + 0.30)
+    repriced = ChainSnapshot(
+        replace(
+            SNAPSHOT.chain,
+            quotes=tuple(dearer if q.contract == locked_back else q for q in SNAPSHOT.chain.quotes),
+        ),
+        0,
+        FEEDS,
+    )
+    h = harness(market=RepricedMarketData(SNAPSHOT, repriced), fill_on_check=None)
+
+    h.bot.run_session()
+
+    scheduled, *rechecks = h.repository.scans
+    first_debit = scheduled.signals[0].prices.debit_mid  # type: ignore[union-attr]
+    for record in rechecks:
+        prices = record.signals[0].prices
+        assert prices is not None and prices.back is not None
+        assert prices.back.mid == pytest.approx(dearer.mid)
+        assert prices.debit_mid == pytest.approx(first_debit + 0.30)  # type: ignore[operator]
+    entry = next(o for o in h.repository.orders if o.priced_from is not None)
+    assert entry.priced_from is not None and entry.priced_from.back is not None
+    assert entry.priced_from.back.mid == pytest.approx(dearer.mid)
+    front_mid = repriced.chain.quote(entry.spread.front.contract).mid
+    assert entry.limit_price == pytest.approx(dearer.mid - front_mid, abs=0.01)
+
+
+def test_a_restart_after_the_scan_locks_the_contracts_from_the_saved_scan() -> None:
+    repository = InMemoryTradeRepository()
+    first = harness(start=at(THU, 15, 25), repository=repository)
+    first.bot.scanner.run(first.bot.scanner.find_reports(), ScanKind.SCHEDULED)
+    restarted = harness(
+        start=at(THU, 15, 40),
+        repository=repository,
+        market=FakeMarketData({"AAPL": MOVED}, {"AAPL": HISTORY}),
+    )
+
+    restarted.bot.run_session()
+
+    assert opens(restarted)[0].spread.strike == 100.0
+
+
+def test_a_recheck_fails_cleanly_when_a_locked_contract_has_no_quote(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    locked_back = OptionContract("AAPL", date(2026, 12, 18), 100.0, OptionRight.CALL)
+    chain = SNAPSHOT.chain
+    gone = ChainSnapshot(
+        replace(chain, quotes=tuple(q for q in chain.quotes if q.contract != locked_back)),
+        0,
+        FEEDS,
+    )
+    h = harness(market=ChangingMarketData(SNAPSHOT, gone))
+
+    with caplog.at_level(logging.INFO):
+        h.bot.run_session()
+
+    assert opens(h) == []
+    assert "locked contract AAPL 2026-12-18 100 call has no fresh quote" in caplog.text
+
+
+def test_on_an_early_close_the_lock_comes_from_the_12_25_scan() -> None:
+    sessions = {**SESSIONS, THU: (at(THU, 9, 30), at(THU, 13))}
+    h = harness(market=ChangingMarketData(SNAPSHOT, MOVED))
+    h.bot = replace(h.bot, calendar=FakeTradingCalendar(sessions))
+
+    h.bot.run_session()
+
+    scheduled, *rechecks = h.repository.scans
+    assert scheduled.started_at == at(THU, 12, 25)
+    lock = next(f for f in rechecks[0].signals[0].filters if f.name == SPREAD_LOCKED)
+    assert lock.detail == "locked from the scheduled scan at 2026-11-19T12:25:00-05:00"
+    assert opens(h)[0].spread.strike == 100.0
+
+
+@dataclass
+class ForgetfulRepository(InMemoryTradeRepository):
+    """Loses scans, as if the scheduled scan could not be saved."""
+
+    def save_scan(self, scan: ScanRecord) -> None:
+        pass
+
+
+def test_no_saved_scheduled_scan_for_a_symbol_skips_its_entry(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    h = harness(repository=ForgetfulRepository())
+
+    with caplog.at_level(logging.INFO):
+        h.bot.run_session()
+
+    assert opens(h) == []
+    assert "AAPL: no saved scheduled scan" in caplog.text
+
+
+# The minimum debit at the natural attempt
+
+
+@dataclass
+class CheapeningMarketData:
+    """From the cheap_from-th leg-quote fetch on, the front trades 0.20 under the back."""
+
+    inner: FakeMarketData
+    cheap_from: int
+    fetches: int = 0
+
+    def screen(self, symbols: Any) -> dict[str, str]:
+        return {}
+
+    def get_chain(self, symbol: str) -> ChainSnapshot:
+        return self.inner.get_chain(symbol)
+
+    def get_history(self, symbol: str, end: date, bars: int) -> Any:
+        return self.inner.get_history(symbol, end, bars)
+
+    def get_leg_quotes(self, contracts: Any) -> Any:
+        self.fetches += 1
+        quotes = self.inner.get_leg_quotes(contracts)
+        if self.fetches < self.cheap_from:
+            return quotes
+        front, back = contracts
+        b = quotes[back]
+        return {front: replace(quotes[front], bid=b.bid - 0.20, ask=b.ask - 0.20), back: b}
+
+
+def test_a_natural_attempt_below_the_minimum_debit_is_not_sent(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Fetch 1 sizes the trade, 2-6 walk it; at fetch 7 (the natural's re-check) the mid
+    # debit is 0.20.
+    market = CheapeningMarketData(FakeMarketData({"AAPL": SNAPSHOT}, {"AAPL": HISTORY}), 7)
+    h = harness(market=market, fill_on_check=None)
+
+    with caplog.at_level(logging.INFO):
+        h.bot.run_session()
+
+    assert [t.client_order_id for t in opens(h)] == [BASE_ID]
+    assert "below the 0.50 minimum" in caplog.text
+
+
+def test_every_risk_warning_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    log_only = replace(
+        RISK,
+        max_spread_cost_pct=0.001,
+        enforce_spread_cost=False,
+        min_debit=1_000.0,
+        enforce_min_debit=False,
+    )
+    h = harness(risk=log_only)
+
+    with caplog.at_level(logging.WARNING):
+        h.bot.run_session()
+
+    assert "round-trip spread cost" in caplog.text and "minimum (not enforced)" in caplog.text
 
 
 # The final entry attempt at the natural price

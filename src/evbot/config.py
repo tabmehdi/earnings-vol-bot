@@ -98,6 +98,8 @@ class ExecutionConfig:
 @dataclass(frozen=True, slots=True)
 class RiskConfig:
     enforce_spread_cost: bool
+    min_debit: float
+    enforce_min_debit: bool
 
 
 @dataclass(frozen=True, slots=True)

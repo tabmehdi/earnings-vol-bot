@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, date, datetime
 
 import pytest
@@ -12,12 +13,16 @@ RISK = RiskManager(
     max_open_positions=5,
     max_committed_pct=0.20,
     enforce_spread_cost=True,
+    min_debit=0.50,
+    enforce_min_debit=True,
 )
 LOG_ONLY = RiskManager(
     max_spread_cost_pct=0.35,
     max_open_positions=5,
     max_committed_pct=0.20,
     enforce_spread_cost=False,
+    min_debit=0.50,
+    enforce_min_debit=True,
 )
 EQUITY = 100_000.0
 NOW = datetime(2026, 11, 19, 20, 45, tzinfo=UTC)
@@ -146,7 +151,8 @@ def test_a_90_percent_spread_cost_is_recorded_but_not_rejected_when_not_enforced
     assert decision.approved
     assert decision.spread_cost is not None
     assert decision.spread_cost.share == pytest.approx(0.90)
-    assert "90.0%" in decision.warning and "not enforced" in decision.warning
+    (warning,) = decision.warnings
+    assert "90.0%" in warning and "not enforced" in warning
 
 
 def test_a_90_percent_spread_cost_is_rejected_when_enforced() -> None:
@@ -168,8 +174,86 @@ def test_the_other_checks_still_apply_when_spread_cost_is_not_enforced() -> None
 def test_an_approval_within_the_limit_carries_its_estimate_and_no_warning() -> None:
     decision = LOG_ONLY.approve(calendar(), *TIGHT, contracts=1, open_positions=(), equity=EQUITY)
 
-    assert decision.approved and decision.warning == ""
+    assert decision.approved and decision.warnings == ()
     assert decision.spread_cost is not None
     assert (decision.spread_cost.round_trip, decision.spread_cost.mid_debit) == pytest.approx(
         (0.30, 2.05)
     )
+
+
+# Minimum debit, and a reason code on every rejection
+
+# Front 1.00/1.10 (mid 1.05), back 1.35/1.45 (mid 1.40): mid debit 0.35, below 0.50.
+CHEAP = legs((1.00, 1.10), (1.35, 1.45))
+
+
+def test_a_debit_below_the_minimum_is_rejected_with_its_code() -> None:
+    decision = RISK.approve(calendar(), *CHEAP, contracts=1, open_positions=(), equity=EQUITY)
+
+    assert not decision.approved
+    assert decision.code == "min_debit"
+    assert decision.reason == "mid debit 0.35 is below the 0.50 minimum"
+
+
+def test_a_debit_below_the_minimum_only_warns_when_not_enforced() -> None:
+    # Both checks log-only: round trip 0.10 + 0.10 = 0.20 is 57% of 0.35, above 35% too.
+    both_log_only = replace(LOG_ONLY, enforce_min_debit=False)
+
+    decision = both_log_only.approve(
+        calendar(), *CHEAP, contracts=1, open_positions=(), equity=EQUITY
+    )
+
+    assert decision.approved and decision.code == ""
+    assert len(decision.warnings) == 2
+    assert "below the 0.50 minimum (not enforced)" in decision.warnings[0]
+    assert "round-trip spread cost" in decision.warnings[1]
+
+
+def test_a_debit_exactly_at_the_minimum_is_allowed() -> None:
+    # Back 1.50/1.60 (mid 1.55) - front mid 1.05 = 0.50.
+    decision = LOG_ONLY.approve(
+        calendar(),
+        *legs((1.00, 1.10), (1.50, 1.60)),
+        contracts=1,
+        open_positions=(),
+        equity=EQUITY,
+    )
+
+    assert decision.approved
+    assert not any("minimum" in warning for warning in decision.warnings)
+
+
+@pytest.mark.parametrize(
+    ("positions", "contracts", "quotes", "code"),
+    [
+        ((), 1, legs((1.00, 1.10), (3.00, 3.80)), "spread_cost"),
+        ((), 500, TIGHT, "committed"),
+        ((), 1, legs((3.00, 3.10), (1.00, 1.10)), "no_debit"),
+    ],
+)
+def test_every_rejection_carries_a_code(
+    positions: tuple[Position, ...],
+    contracts: int,
+    quotes: tuple[OptionQuote, OptionQuote],
+    code: str,
+) -> None:
+    decision = RISK.approve(
+        calendar(), *quotes, contracts=contracts, open_positions=positions, equity=EQUITY
+    )
+
+    assert not decision.approved and decision.code == code
+
+
+def test_a_held_symbol_and_a_full_book_have_their_codes() -> None:
+    held_aapl = RISK.approve(
+        calendar("AAPL"), *TIGHT, contracts=1, open_positions=(held("AAPL"),), equity=EQUITY
+    )
+    full = RISK.approve(
+        calendar("AAPL"),
+        *TIGHT,
+        contracts=1,
+        open_positions=tuple(held(s) for s in ("A", "B", "C", "D", "E")),
+        equity=EQUITY,
+    )
+
+    assert (held_aapl.code, full.code) == ("held", "open_positions")

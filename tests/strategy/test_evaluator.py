@@ -1,12 +1,14 @@
+from dataclasses import replace
 from datetime import date
 
 import pytest
 
 from evbot.config import DEFAULT_CONFIG_PATH, load_config
 from evbot.domain.events import EarningsEvent, ReportTiming
-from evbot.domain.options import OptionChain
+from evbot.domain.options import OptionChain, OptionContract, OptionRight
 from evbot.domain.prices import PriceHistory
 from evbot.domain.signals import FilterResult, Signal, Verdict
+from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.strategy.evaluator import MarketContext, SignalEvaluator
 from evbot.strategy.filters import (
     AVG_VOLUME,
@@ -278,3 +280,88 @@ def test_without_a_spread_only_spot_is_recorded() -> None:
     assert prices is not None
     assert (prices.front, prices.back, prices.debit_mid) == (None, None, None)
     assert prices.spot == SPOT
+
+
+# Contracts locked at the scheduled scan (re-checks price them, never re-select)
+
+
+def call(expiry: date, strike: float) -> OptionContract:
+    return OptionContract("AAPL", expiry, strike, OptionRight.CALL)
+
+
+LOCKED_100 = CalendarSpread(Leg(call(FRONT, 100.0), Side.SELL), Leg(call(BACK, 100.0), Side.BUY))
+
+
+def evaluate_locked(chain: OptionChain, locked: CalendarSpread) -> Signal:
+    context = MarketContext(
+        EVENT, chain, build_history(CALM, LIQUID_VOLUME), MONTHLIES, locked_spread=locked
+    )
+    return evaluator().evaluate(context)
+
+
+def test_a_locked_spread_is_priced_even_when_the_spot_moved_to_another_strike() -> None:
+    # Spot 104: a fresh selection would take the 105 strike.
+    moved = replace(build_chain(BACKWARDATED), spot=104.0)
+    assert chain_recommended().spread == LOCKED_100
+    assert evaluator().selector.select(moved, EVENT, MONTHLIES).spread != LOCKED_100
+
+    signal = evaluate_locked(moved, LOCKED_100)
+
+    assert signal.spread == LOCKED_100
+    assert signal.verdict is Verdict.RECOMMENDED
+    assert signal.prices is not None and signal.prices.front is not None
+    assert signal.prices.front.mid == pytest.approx(moved.quote(LOCKED_100.front.contract).mid)
+
+
+def test_a_locked_contract_without_a_fresh_quote_is_avoid_with_the_reason() -> None:
+    chain = build_chain(BACKWARDATED)
+    missing = LOCKED_100.back.contract
+    without = replace(chain, quotes=tuple(q for q in chain.quotes if q.contract != missing))
+
+    signal = evaluate_locked(without, LOCKED_100)
+
+    assert signal.verdict is Verdict.AVOID and signal.spread is None
+    (spread_check,) = [r for r in signal.filters if r.name == SPREAD_AVAILABLE]
+    assert not spread_check.passed
+    assert "locked contract AAPL 2026-12-18 100 call has no fresh quote" in spread_check.detail
+    assert signal.metrics is not None  # the metrics still come from the fresh chain
+
+
+def test_a_locked_spread_must_be_on_the_events_symbol() -> None:
+    other = CalendarSpread(
+        Leg(OptionContract("MSFT", FRONT, 100.0, OptionRight.CALL), Side.SELL),
+        Leg(OptionContract("MSFT", BACK, 100.0, OptionRight.CALL), Side.BUY),
+    )
+
+    with pytest.raises(ValueError):
+        evaluate_locked(build_chain(BACKWARDATED), other)
+
+
+def test_a_locked_spread_takes_the_fresh_chains_prices() -> None:
+    # The back leg is 0.30 dearer than when the spread was locked: the debit follows it.
+    chain = build_chain(BACKWARDATED)
+    old_back = chain.quote(LOCKED_100.back.contract)
+    dearer = replace(old_back, bid=old_back.bid + 0.30, ask=old_back.ask + 0.30)
+    repriced = replace(
+        chain, quotes=tuple(dearer if q.contract == dearer.contract else q for q in chain.quotes)
+    )
+
+    signal = evaluate_locked(repriced, LOCKED_100)
+
+    assert signal.spread == LOCKED_100
+    assert signal.prices is not None and signal.prices.back is not None
+    assert signal.prices.back.mid == pytest.approx(dearer.mid)
+    front_mid = repriced.quote(LOCKED_100.front.contract).mid
+    assert signal.prices.debit_mid == pytest.approx(dearer.mid - front_mid)
+
+
+def test_a_missing_locked_front_is_named_in_the_reason() -> None:
+    chain = build_chain(BACKWARDATED)
+    missing = LOCKED_100.front.contract
+    without = replace(chain, quotes=tuple(q for q in chain.quotes if q.contract != missing))
+
+    signal = evaluate_locked(without, LOCKED_100)
+
+    assert signal.verdict is Verdict.AVOID and signal.spread is None
+    (spread_check,) = [r for r in signal.filters if r.name == SPREAD_AVAILABLE]
+    assert "locked contract AAPL 2026-11-20 100 call has no fresh quote" in spread_check.detail

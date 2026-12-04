@@ -208,6 +208,8 @@ def build_trading_bot(
             execution_config.max_open_positions,
             execution_config.max_committed_pct,
             config.risk.enforce_spread_cost,
+            config.risk.min_debit,
+            config.risk.enforce_min_debit,
         ),
         session_settings(config),
     )

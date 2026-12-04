@@ -507,6 +507,23 @@ def test_dec04_docu_like_exit_never_steps_toward_the_bogus_natural() -> None:
     assert execution.clock.waited.count(BAD_QUOTE_WAIT) == 2  # type: ignore[attr-defined]
 
 
+def test_a_partial_fill_seen_during_a_hold_is_kept_and_the_rest_cancelled() -> None:
+    # The 0.67 order is checked once after its step (no fill); the poll during the hold on the
+    # bad quote is its second check, where 2 of 3 fill. A replace now could drop those fills.
+    good, bad = DEC04_DOCU_LIKE_GOOD, DEC04_DOCU_LIKE_BAD
+    execution, broker, _ = sequenced(
+        QuoteSequence([good, bad, good]), fill_on_check=2, partial_fill=2
+    )
+
+    closed, remaining = close_trade(execution)
+
+    assert broker.replaced == []
+    assert broker.cancelled
+    assert closed is not None and closed.exit is not None
+    assert (closed.entry.quantity, closed.exit.net_price) == (2, 0.67)
+    assert remaining is not None and remaining.entry.quantity == 1
+
+
 def test_an_exit_on_bad_quotes_only_sends_nothing() -> None:
     execution, broker, _ = sequenced(QuoteSequence([DEC04_DOCU_LIKE_BAD]), fill_on_check=None)
 

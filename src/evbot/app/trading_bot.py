@@ -106,6 +106,7 @@ class TradingBot:
         must not spin), and hard-stop rounds at least hard_stop_gap_seconds apart. Walks are
         counted per position for this session only; a restart counts again from one."""
         walks: dict[str, int] = {}
+        hard_warned: set[str] = set()  # positions whose hard-stop start was logged
         hard_stop = self._today_at(self.settings.exit_hard_stop)
         while True:
             due = self._due_positions()
@@ -113,8 +114,10 @@ class TradingBot:
                 return
             round_started = self.clock.now()
             for position in due:
-                walks[position.position_id] = walks.get(position.position_id, 0) + 1
-                self._exit(position, cutoff, walks[position.position_id])
+                position_id = position.position_id
+                walks[position_id] = walks.get(position_id, 0) + 1
+                if self._exit(position, cutoff, walks[position_id], position_id not in hard_warned):
+                    hard_warned.add(position_id)
             remaining = self._due_positions()
             if not remaining:
                 return
@@ -140,11 +143,12 @@ class TradingBot:
             if not p.exit_failed and p.exit_at is not None and p.exit_at <= now
         ]
 
-    def _exit(self, position: Position, cutoff: datetime, walk: int) -> None:
+    def _exit(self, position: Position, cutoff: datetime, walk: int, warn_hard: bool) -> bool:
         """One exit walk, the walk-th for this position today. It steps from the mid, prices at
         the natural of a good quote from max_exit_walks or exit_natural_at, and at the natural
         of any quote from the hard stop or the expiry-day deadline. cutoff is close - 5 today:
-        no exit order is sent, or walked, after it."""
+        no exit order is sent, or walked, after it. warn_hard logs the hard stop's start (once
+        per position); returns True for a hard-stop walk."""
         now = self.clock.now()
         if now >= cutoff:
             logger.warning(
@@ -152,7 +156,7 @@ class TradingBot:
                 position.position_id,
                 cutoff,
             )
-            return
+            return False
         s = self.settings
         deadline = self._exit_deadline(position)
         natural_at, hard_stop = self._today_at(s.exit_natural_at), self._today_at(s.exit_hard_stop)
@@ -163,7 +167,7 @@ class TradingBot:
         # A walk never runs past the next change of pricing mode, so the hard stop is on time.
         boundaries = [moment for moment in (natural_at, hard_stop, deadline) if moment > now]
         walk_deadline = min(now + length, cutoff, *boundaries)
-        if hard and not final:
+        if hard and not final and warn_hard:
             logger.warning(
                 "%s: past the hard stop %s; closing at the natural whatever the quote, "
                 "check by hand",
@@ -200,6 +204,7 @@ class TradingBot:
                 remaining.entry.quantity,
                 deadline,
             )
+        return hard and not final
 
     def _today_at(self, moment: time) -> datetime:
         today = self.clock.now().astimezone(NEW_YORK).date()

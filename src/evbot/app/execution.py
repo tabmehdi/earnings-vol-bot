@@ -337,7 +337,6 @@ class ExecutionService:
                 ticket.limit_price,
             )
         contracts = _traded(spread, leg)
-        quotes: Quotes | None = None
         replaced: OrderTicket | None = None  # the order the live one replaced
         schedule: dict[int, float] = {}  # step -> limit, from the first quotes of this walk
         first_mid: float | None = None
@@ -353,32 +352,36 @@ class ExecutionService:
             if self.clock.now() >= deadline:
                 logger.info("%s: deadline %s reached", client_order_id, deadline)
                 break
+            problem: str | None = None
             try:
                 quotes = self.market_data.get_leg_quotes(contracts)
             except PortError as error:
+                if not checking:
+                    logger.warning(
+                        "%s: no leg quotes (%s); skipping a step", client_order_id, error
+                    )
+                    self._pause(deadline, since=self.clock.now())
+                    index += 1
+                    continue
+                problem = str(error)
+            else:
+                fetched_at = self.clock.now()
+                natural = self._price(spread, intent, leg, None, quotes)
+                mid = _mid(spread, leg, quotes)
                 if checking:
-                    held_on_bad = self._hold(
-                        client_order_id, ticket, str(error), deadline, held_on_bad
-                    )
-                    continue
-                logger.warning("%s: no leg quotes (%s); skipping a step", client_order_id, error)
-                self._pause(deadline, since=self.clock.now())
-                index += 1
+                    sold, bought = _by_side(spread, intent, leg, quotes)
+                    problem = self.exit_quotes.problem(natural, mid, previous_mid, sold, bought)
+                    previous_mid = mid
+            if problem is not None:
+                ticket = self._hold(client_order_id, ticket, problem, deadline, held_on_bad)
+                held_on_bad = True
+                if ticket is not None and (
+                    ticket.is_done or ticket.status is OrderStatus.PARTIALLY_FILLED
+                ):
+                    break  # filled, partly filled or ended during the hold: never re-price it
                 continue
-            fetched_at = self.clock.now()
-            paying = _pays(spread, intent, leg)
-            natural = self._price(spread, intent, leg, None, quotes)
-            mid = _mid(spread, leg, quotes)
-            if checking:
-                sold, bought = _by_side(spread, intent, leg, quotes)
-                problem = self.exit_quotes.problem(natural, mid, previous_mid, sold, bought)
-                previous_mid = mid
-                if problem is not None:
-                    held_on_bad = self._hold(
-                        client_order_id, ticket, problem, deadline, held_on_bad
-                    )
-                    continue
             index += 1
+            paying = _pays(spread, intent, leg)
             if attempt is None:
                 scheduled = natural
             else:
@@ -546,9 +549,10 @@ class ExecutionService:
         problem: str,
         deadline: datetime,
         warned: bool,
-    ) -> bool:
+    ) -> OrderTicket | None:
         """A bad quote: no step and no send; the live order (if any) keeps its limit while the
-        quote is fetched again shortly. Returns True: this walk has warned."""
+        quote is fetched again shortly. Returns the live order's state after the wait, since it
+        may fill meanwhile."""
         holding = "nothing sent yet" if ticket is None else f"holding at {ticket.limit_price:.2f}"
         logger.log(
             logging.INFO if warned else logging.WARNING,
@@ -558,11 +562,8 @@ class ExecutionService:
             holding,
             self.bad_quote_wait_seconds,
         )
-        until = min(self.clock.now() + timedelta(seconds=self.bad_quote_wait_seconds), deadline)
-        remaining = (until - self.clock.now()).total_seconds()
-        if remaining > 0:
-            self.clock.wait(remaining)
-        return True
+        self._pause(deadline, since=self.clock.now(), seconds=self.bad_quote_wait_seconds)
+        return None if ticket is None else self._check(ticket)
 
     def _log_drift(self, client_order_id: str, first_mid: float | None, mid: float) -> None:
         """Logs only: the data says whether the walk should react to a moving market."""
@@ -658,10 +659,11 @@ class ExecutionService:
         if outcome.ticket is not None and outcome.ticket.filled_quantity:
             self.repository.save_order(outcome.ticket)
 
-    def _pause(self, deadline: datetime, since: datetime) -> None:
-        """Until one step after since (or the deadline): time spent since then, on a snapshot
-        for instance, comes out of the pause, not on top of it."""
-        until = min(since + timedelta(seconds=self.pricing.step_seconds), deadline)
+    def _pause(self, deadline: datetime, since: datetime, seconds: float | None = None) -> None:
+        """Until one step (or seconds) after since, or the deadline: time spent since then, on a
+        snapshot for instance, comes out of the pause, not on top of it."""
+        step = self.pricing.step_seconds if seconds is None else seconds
+        until = min(since + timedelta(seconds=step), deadline)
         remaining = (until - self.clock.now()).total_seconds()
         if remaining > 0:
             self.clock.wait(remaining)

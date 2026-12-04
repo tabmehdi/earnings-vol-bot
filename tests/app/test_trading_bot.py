@@ -20,6 +20,7 @@ from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.snapshots import ChainSnapshot, DataFeeds
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position
+from evbot.ports.errors import BrokerError
 from evbot.strategy.pricing import ExitQuoteCheck, MidWalkPolicy
 from evbot.strategy.risk import RiskManager
 from evbot.strategy.sizing import FixedRiskSizer
@@ -793,7 +794,50 @@ def test_at_the_hard_stop_the_natural_goes_out_whatever_the_quote(
     assert starts[0] == at(THU, 11)  # nothing sent on the bad quotes before the hard stop
     assert all(t.limit_price == 0.01 for t in closes(h))
     assert all(b - a >= timedelta(seconds=60) for a, b in pairwise(starts))
+    assert caplog.text.count("past the hard stop") == 1  # logged on the first hard walk only
+    assert caplog.text.count("still open after a hard-stop walk") == len(starts)  # each failure
     assert "check by hand" in caplog.text
+
+
+@dataclass
+class DownBroker(FakeBroker):
+    """Every call fails at once, as when the broker is unreachable; exit attempts are timed."""
+
+    attempts: list[datetime] = field(default_factory=list)
+
+    def find_order(self, *args: Any) -> Any:
+        self.attempts.append(self.clock.now())  # the first call of every exit attempt
+        raise BrokerError("broker down")
+
+    def account_equity(self, *args: Any) -> Any:
+        raise BrokerError("broker down")
+
+    def submit(self, *args: Any, **kwargs: Any) -> Any:
+        raise BrokerError("broker down")
+
+    def order(self, *args: Any) -> Any:
+        raise BrokerError("broker down")
+
+    def replace(self, *args: Any) -> Any:
+        raise BrokerError("broker down")
+
+    def cancel(self, *args: Any) -> Any:
+        raise BrokerError("broker down")
+
+    def held_contracts(self, *args: Any) -> Any:
+        raise BrokerError("broker down")
+
+
+def test_exit_attempts_on_a_broker_that_fails_at_once_are_a_walk_step_apart() -> None:
+    h = due_position_harness()
+    down = DownBroker(h.clock)
+    h.bot = replace(h.bot, broker=down, execution=replace(h.bot.execution, broker=down))
+
+    h.bot.run_session()
+
+    assert len(down.attempts) > 1
+    step = timedelta(seconds=h.bot.execution.pricing.step_seconds)
+    assert all(b - a >= step for a, b in pairwise(down.attempts))
 
 
 def test_on_the_expiry_day_the_last_attempt_is_natural_then_exit_failed(

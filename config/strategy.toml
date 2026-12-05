@@ -98,3 +98,5 @@ trades_dir = "data/trades"
 [sync]
 # The database backfill starts here (ADR 0008); positions are always copied.
 since = "2026-11-16"
+# New York time of the weekday sync timer: after the session, early closes included.
+start = "16:30"

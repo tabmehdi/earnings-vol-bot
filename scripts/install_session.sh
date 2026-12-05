@@ -3,6 +3,7 @@
 # a systemd timer at [schedule].session_start New York time on weekdays. The session itself
 # skips market holidays and reads each day's open and close (early closes included).
 # It also removes the scan-only timer an older install may have left: the session runs the scan.
+# With DATABASE_URL in .env, it adds a weekday timer at [sync].start for the Postgres sync.
 # Run from the cloned repository as a user with sudo rights:
 #   bash scripts/install_session.sh
 set -euo pipefail
@@ -94,3 +95,52 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now "${SERVICE}.timer"
 systemctl list-timers "${SERVICE}.timer" --no-pager
 echo "Installed. Logs: ${REPO_DIR}/data/logs/session_<date>.log and journalctl -u ${SERVICE}.service"
+
+echo "== database sync timer"
+SYNC=evbot-sync
+if grep -q '^DATABASE_URL=' .env; then
+  SYNC_START="$("$REPO_DIR/.venv/bin/python" -c \
+    'from evbot.config import load_config; print(load_config().sync.start)')"
+  if [[ ! "$SYNC_START" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+    echo "[sync].start must be HH:MM, got '$SYNC_START'" >&2
+    exit 1
+  fi
+  SYNC_CALENDAR="Mon..Fri *-*-* ${SYNC_START}:00 America/New_York"
+  systemd-analyze calendar "$SYNC_CALENDAR"
+
+  sudo tee "/etc/systemd/system/${SYNC}.service" >/dev/null <<UNIT
+[Unit]
+Description=evbot sync: local records to the Postgres replica
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=${RUN_USER}
+WorkingDirectory=${REPO_DIR}
+ExecStart=${REPO_DIR}/.venv/bin/python -m evbot.main_sync
+# A failure (database down) is retried by the next run; nothing restarts it sooner.
+TimeoutStartSec=30min
+UNIT
+
+  sudo tee "/etc/systemd/system/${SYNC}.timer" >/dev/null <<UNIT
+[Unit]
+Description=Sync the evbot records to Postgres at ${SYNC_START} New York time on weekdays
+
+[Timer]
+OnCalendar=${SYNC_CALENDAR}
+# Missed while the VM was off: run on boot.
+Persistent=true
+Unit=${SYNC}.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now "${SYNC}.timer"
+  systemctl list-timers "${SYNC}.timer" --no-pager
+  echo "Sync logs: journalctl -u ${SYNC}.service"
+else
+  echo "No DATABASE_URL in .env: the database sync timer is not installed."
+fi

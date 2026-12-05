@@ -115,6 +115,7 @@ class RiskConfig:
 @dataclass(frozen=True, slots=True)
 class SyncConfig:
     since: str  # ISO date: the first day of records copied to the database
+    start: str  # HH:MM New York: when the installer's timer runs the sync on weekdays
 
 
 @dataclass(frozen=True, slots=True)

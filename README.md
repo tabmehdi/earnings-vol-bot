@@ -23,6 +23,7 @@ Event-driven options trading bot that sells earnings IV crush with long calendar
 - Google Cloud e2-micro VM, always on.
 - One systemd timer starts the session at 09:00 ET on weekdays; the session runs the exits (09:45), the scan (15:25) and the entries (15:45), all moved earlier on early-close days.
 - Records are local files: JSONL for signals, orders, positions and sessions; Parquet for option chains and price history.
+- A second timer (16:30 ET) copies the JSONL records to a Postgres replica. The bot never reads the database, so an outage never stops trading; the next run catches up.
 
 ## Project layout
 ```
@@ -31,7 +32,7 @@ src/evbot/
   strategy/   metrics, filters, verdict, selection, sizing, pricing
   ports/      interfaces to the outside world
   app/        Scanner, ExecutionService, TradingBot
-  adapters/   Nasdaq, Alpaca, FRED, JSONL and Parquet storage
+  adapters/   Nasdaq, Alpaca, FRED, JSONL and Parquet storage, Postgres replica
   backtest/   planned (Phase 7): simulated data, broker and clock + Backtester
 ```
 The code follows a ports-and-adapters architecture. The domain and strategy layers are pure Python with no I/O, the application services depend only on interfaces in `ports/`, and concrete integrations live at the edge. The backtester will wire the same `TradingBot` to simulated adapters, so a backtest exercises the code that trades; import-linter enforces the layer boundaries in CI.

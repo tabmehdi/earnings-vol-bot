@@ -49,7 +49,7 @@ src/evbot/
   ports/      interfaces to the outside world
   app/        Scanner, ExecutionService, TradingBot
   adapters/   Nasdaq, Alpaca, FRED, JSONL and Parquet storage, Postgres replica
-  backtest/   planned (Phase 7): simulated data, broker and clock + Backtester
+  backtest/   planned (Phase 9): simulated data, broker and clock + Backtester
 ```
 The code follows a ports-and-adapters architecture. The domain and strategy layers are pure Python with no I/O, the application services depend only on interfaces in `ports/`, and concrete integrations live at the edge. The backtester will wire the same `TradingBot` to simulated adapters, so a backtest exercises the code that trades; import-linter enforces the layer boundaries in CI.
 
@@ -67,6 +67,7 @@ Paper trading live on a GCP VM since November 2026.
 |---|---|---|
 | 0–4 | Skeleton, domain, strategy, read-only adapters, scanner and recorder | done |
 | 5 | Paper execution | done |
-| 6 | Data capture and the Supabase (Postgres) schema | in progress |
-| 7 | Backtester and cost model | next |
-| 8 | Dashboard | planned |
+| 6 | Supabase (Postgres) replica, sync job and weekly backup | done |
+| 7 | Telegram notifications | next |
+| 8 | Dashboard (read-only database access plus a commands table) | planned |
+| 9 | Backtester and cost model (go/no-go) | planned |

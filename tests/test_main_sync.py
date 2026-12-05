@@ -469,6 +469,29 @@ def test_a_position_closed_locally_updates_its_row(connection: Any, tmp_path: Pa
 
 @pytest.mark.postgres
 @needs_postgres
+def test_a_position_whose_signal_predates_since_syncs_with_its_signal(
+    connection: Any, tmp_path: Path
+) -> None:
+    local = write_records(tmp_path)
+    early_id = "3c2b1a09-8f7e-4d6c-9b5a-493827160f5e"
+    early = datetime(2026, 11, 13, 15, 45, tzinfo=NEW_YORK)  # before SINCE (Nov 16)
+    local.save_scan(ScanRecord(ScanKind.RECHECK, early, early, (aapl_signal(early_id, early),)))
+    early_position = "AAPL-2026-11-14-open"
+    local.save_position(replace(POSITION, position_id=early_position, entry_signal_id=early_id))
+
+    assert main_sync.sync(local, PostgresReplica(connection), SINCE) == 0
+
+    linked = rows(
+        connection,
+        "select entry_signal_id::text from positions where position_id = %s",
+        early_position,
+    )
+    assert linked == [(early_id,)]
+    assert rows(connection, "select count(*) from signals where signal_id = %s", early_id) == [(1,)]
+
+
+@pytest.mark.postgres
+@needs_postgres
 def test_a_position_whose_signal_is_missing_stops_the_sync_naming_both(
     connection: Any, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

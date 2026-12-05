@@ -112,6 +112,26 @@ def test_dated_files_and_session_lines_before_since_are_left_out(tmp_path: Path)
     assert files[1].content == SessionLog((SESSION,))
 
 
+def test_a_scan_before_since_comes_when_a_position_points_to_one_of_its_signals(
+    tmp_path: Path,
+) -> None:
+    repo = repository(tmp_path)
+    signal_id = "5c4b3a29-1807-4f6e-8d5c-4b3a29180706"
+    scheduled = record(ScanKind.SCHEDULED, datetime(2026, 11, 13, 20, 25, tzinfo=UTC))
+    recheck = record(ScanKind.RECHECK, datetime(2026, 11, 13, 20, 45, tzinfo=UTC))
+    held = replace(recheck.signals[0], signal_id=signal_id)
+    repo.save_scan(scheduled)  # no position points to its signals: left out
+    repo.save_scan(replace(recheck, signals=(held, *recheck.signals[1:])))
+    repo.save_position(replace(POSITION, entry_signal_id=signal_id))
+
+    names = [file.name for file in repo.record_files(SINCE)]
+
+    assert names == [
+        "signals/date=2026-11-13/recheck_154500.jsonl",
+        "trades/positions/AAPL-2026-11-20.json",
+    ]
+
+
 def test_a_split_position_keeps_its_id_in_the_content(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     closing, _ = POSITION.split(1)

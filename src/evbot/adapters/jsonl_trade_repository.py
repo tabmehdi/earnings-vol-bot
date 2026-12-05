@@ -207,13 +207,16 @@ class JsonlTradeRepository:
     def record_files(self, since: date) -> Iterator[RecordFile]:
         """Every record file from since on, parsed one at a time, in the order their database
         rows depend on: reports before the scans that point to them, scans before the positions
-        that point to their signals. Positions carry no day, so all of them come."""
+        that point to their signals. Positions carry no day, so all of them come, and so does
+        any older scan file holding a signal a position points to."""
         for path in _dated(self._root / "earnings", "seen=", since):
             yield self._parsed(path, _earnings_list)
-        for folder in _dated(self._root, "date=", since, suffix=""):
+        position_signals = {p.entry_signal_id for p in self.all_positions() if p.entry_signal_id}
+        for folder in _dated(self._root, "date=", date.min, suffix=""):
             # By the New York time in the name, so the 15:25 scan comes before its re-checks.
             for path in sorted(folder.glob("*.jsonl"), key=lambda p: p.stem.rsplit("_", 1)[-1]):
-                yield self._parsed(path, lambda _, text: self._scan_from(text))
+                if _file_day(folder) >= since or _mentions_any(path, position_signals):
+                    yield self._parsed(path, lambda _, text: self._scan_from(text))
         for path in _dated(self._trades / "orders", "date=", since):
             yield self._parsed(path, lambda path, text: OrderLog(_file_day(path), _tickets(text)))
         for path in sorted((self._trades / "positions").glob("*.json")):
@@ -358,6 +361,16 @@ def _dated(folder: Path, prefix: str, since: date, suffix: str = ".jsonl") -> li
         return sorted(path for path in paths if _file_day(path) >= since)
     except ValueError as error:
         raise RepositoryError(f"unexpected record name in {folder}: {error!r}") from error
+
+
+def _mentions_any(path: Path, texts: set[str]) -> bool:
+    if not texts:
+        return False
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, ValueError) as error:
+        raise RepositoryError(f"cannot read {path}: {error!r}") from error
+    return any(text in content for text in texts)
 
 
 def _file_day(path: Path) -> date:

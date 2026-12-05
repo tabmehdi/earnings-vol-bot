@@ -431,6 +431,21 @@ def test_prints_sharing_every_key_column_are_numbered_in_file_order(
 
 @pytest.mark.postgres
 @needs_postgres
+def test_a_day_audited_again_with_fewer_prints_drops_the_old_rows(
+    connection: Any, tmp_path: Path
+) -> None:
+    local = write_records(tmp_path)  # 3 AAPL prints on DAY
+    replica = PostgresReplica(connection)
+    main_sync.sync(local, replica, SINCE)
+
+    local.save_calendar_prints(DAY, ("AAPL",), (replace(PRINT, size=5),))
+    assert main_sync.sync(local, replica, SINCE) == 0
+
+    assert rows(connection, "select size, ordinal from calendar_prints") == [(5, 0)]
+
+
+@pytest.mark.postgres
+@needs_postgres
 def test_a_second_run_writes_nothing_and_a_forced_rerun_changes_nothing(
     connection: Any, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -1,6 +1,7 @@
+import hashlib
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,14 @@ from evbot.domain.orders import (
     OrderStatus,
     OrderTicket,
     SpreadLeg,
+)
+from evbot.domain.records import (
+    DayPrints,
+    EarningsList,
+    OrderLog,
+    RecordContent,
+    RecordFile,
+    SessionLog,
 )
 from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.sessions import SessionRecord
@@ -61,8 +70,7 @@ class JsonlTradeRepository:
         if not path.exists():
             return ()
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-            return tuple(_order(json.loads(line)) for line in lines if line)
+            return _tickets(path.read_text(encoding="utf-8"))
         except (OSError, KeyError, TypeError, ValueError) as error:
             raise RepositoryError(f"cannot read orders for {day}: {error!r}") from error
 
@@ -196,8 +204,43 @@ class JsonlTradeRepository:
             raise RepositoryError(f"cannot read scans for {day}: {error!r}") from error
         return tuple(sorted(scans, key=lambda scan: scan.started_at))
 
+    def record_files(self, since: date) -> Iterator[RecordFile]:
+        """Every record file from since on, parsed one at a time, in the order their database
+        rows depend on: reports before the scans that point to them, scans before the positions
+        that point to their signals. Positions carry no day, so all of them come."""
+        for path in _dated(self._root / "earnings", "seen=", since):
+            yield self._parsed(path, _earnings_list)
+        for folder in _dated(self._root, "date=", since, suffix=""):
+            # By the New York time in the name, so the 15:25 scan comes before its re-checks.
+            for path in sorted(folder.glob("*.jsonl"), key=lambda p: p.stem.rsplit("_", 1)[-1]):
+                yield self._parsed(path, lambda _, text: self._scan_from(text))
+        for path in _dated(self._trades / "orders", "date=", since):
+            yield self._parsed(path, lambda path, text: OrderLog(_file_day(path), _tickets(text)))
+        for path in sorted((self._trades / "positions").glob("*.json")):
+            yield self._parsed(path, lambda _, text: _position(json.loads(text)))
+        for path in _dated(self._root / "calendar_prints", "date=", since):
+            yield self._parsed(path, _day_prints)
+        sessions = self._trades / "sessions.jsonl"
+        if sessions.exists():
+            yield self._parsed(sessions, lambda _, text: _session_log(text, since))
+
+    def _parsed(self, path: Path, parse: Callable[[Path, str], RecordContent]) -> RecordFile:
+        if path.is_relative_to(self._trades):
+            name = f"trades/{path.relative_to(self._trades).as_posix()}"
+        else:
+            name = f"signals/{path.relative_to(self._root).as_posix()}"
+        try:
+            raw = path.read_bytes()
+            content = parse(path, raw.decode("utf-8"))
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            raise RepositoryError(f"cannot read {name}: {error!r}") from error
+        return RecordFile(name, hashlib.sha256(raw).hexdigest(), content)
+
     def _read(self, path: Path) -> ScanRecord:
-        lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+        return self._scan_from(path.read_text(encoding="utf-8"))
+
+    def _scan_from(self, text: str) -> ScanRecord:
+        lines = [json.loads(line) for line in text.splitlines() if line]
         header, signal_lines = lines[0], lines[1:]
         deadline = header["entry_deadline"]
         return ScanRecord(
@@ -306,6 +349,77 @@ class JsonlTradeRepository:
             line.get("signal_id", ""),  # both absent in lines written before ids
             _time(line.get("chain_as_of")),
         )
+
+
+def _dated(folder: Path, prefix: str, since: date, suffix: str = ".jsonl") -> list[Path]:
+    """The files (or, with no suffix, folders) named <prefix><day><suffix>, from since on."""
+    paths = [path for path in folder.glob(f"{prefix}*{suffix}") if suffix or path.is_dir()]
+    try:
+        return sorted(path for path in paths if _file_day(path) >= since)
+    except ValueError as error:
+        raise RepositoryError(f"unexpected record name in {folder}: {error!r}") from error
+
+
+def _file_day(path: Path) -> date:
+    """The day in a name like date=2026-11-19.jsonl or seen=2026-11-19.jsonl."""
+    return date.fromisoformat(path.name.removesuffix(".jsonl").split("=", 1)[1])
+
+
+def _rows(text: str) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in text.splitlines() if line]
+
+
+def _tickets(text: str) -> tuple[OrderTicket, ...]:
+    return tuple(_order(row) for row in _rows(text))
+
+
+def _earnings_list(path: Path, text: str) -> EarningsList:
+    events = tuple(
+        EarningsEvent(
+            row["symbol"], date.fromisoformat(row["report_date"]), ReportTiming(row["timing"])
+        )
+        for row in _rows(text)
+    )
+    return EarningsList(_file_day(path), events)
+
+
+def _day_prints(path: Path, text: str) -> DayPrints:
+    prints = []
+    for row in _rows(text):
+        right = OptionRight(row["right"])
+        front, back = (
+            OptionContract(row["symbol"], date.fromisoformat(row[expiry]), row["strike"], right)
+            for expiry in ("front_expiry", "back_expiry")
+        )
+        prints.append(
+            CalendarPrint(
+                CalendarSpread(Leg(front, Side.SELL), Leg(back, Side.BUY)),
+                datetime.fromisoformat(row["traded_at"]),
+                row["size"],
+                row["front_price"],
+                row["back_price"],
+            )
+        )
+    return DayPrints(_file_day(path), tuple(prints))
+
+
+def _session_log(text: str, since: date) -> SessionLog:
+    records = (
+        SessionRecord(
+            date.fromisoformat(row["date"]),
+            datetime.fromisoformat(row["started_at"]),
+            datetime.fromisoformat(row["finished_at"]),
+            row["status"],
+            row["equity"],
+            row["scans"],
+            row["candidates"],
+            row["orders_sent"],
+            row["fills"],
+            row["errors"],
+        )
+        for row in _rows(text)
+    )
+    return SessionLog(tuple(record for record in records if record.day >= since))
 
 
 def _leg(fields: dict[str, Any]) -> Leg:

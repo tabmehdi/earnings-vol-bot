@@ -5,6 +5,7 @@ description = "Event-driven options bot that sells earnings IV crush with long c
 readme = "README.md"
 requires-python = "==3.12.*"
 dependencies = [
+    "psycopg[binary]>=3.3.9",
     "pyarrow>=26.0.1",
     "python-dotenv>=1.2.4",
     "requests>=2.34.2",
@@ -19,7 +20,6 @@ build-backend = "uv_build"
 dev = [
     "import-linter>=2.16",
     "mypy>=2.4.1",
-    "psycopg[binary]>=3.3.9",
     "pytest>=9.2.0",
     "ruff>=0.17.4",
     "types-requests>=2.33.0.20261030",
@@ -64,7 +64,7 @@ include_external_packages = true
 name = "Layers"
 type = "layers"
 layers = [
-    "evbot.main_live | evbot.main_backtest",
+    "evbot.main_live | evbot.main_backtest | evbot.main_sync",
     "evbot.adapters | evbot.backtest",
     "evbot.app",
     "evbot.ports",
@@ -81,4 +81,4 @@ modules = ["evbot.adapters", "evbot.backtest"]
 name = "No SDKs in the core"
 type = "forbidden"
 source_modules = ["evbot.domain", "evbot.strategy", "evbot.ports", "evbot.app"]
-forbidden_modules = ["alpaca", "requests", "httpx", "sqlalchemy", "duckdb", "pandas"]
+forbidden_modules = ["alpaca", "requests", "httpx", "sqlalchemy", "duckdb", "pandas", "psycopg"]

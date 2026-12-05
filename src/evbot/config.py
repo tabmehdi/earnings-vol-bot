@@ -113,6 +113,11 @@ class RiskConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class SyncConfig:
+    since: str  # ISO date: the first day of records copied to the database
+
+
+@dataclass(frozen=True, slots=True)
 class StrategyConfig:
     filters: FilterConfig
     structure: StructureConfig
@@ -123,6 +128,7 @@ class StrategyConfig:
     storage: StorageConfig
     execution: ExecutionConfig
     risk: RiskConfig
+    sync: SyncConfig
 
 
 def config_path() -> Path:
@@ -144,4 +150,5 @@ def load_config(path: Path | None = None) -> StrategyConfig:
         storage=StorageConfig(**raw["storage"]),
         execution=ExecutionConfig(**raw["execution"]),
         risk=RiskConfig(**raw["risk"]),
+        sync=SyncConfig(**raw["sync"]),
     )

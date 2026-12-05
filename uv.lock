@@ -119,6 +119,7 @@ name = "evbot"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "psycopg", extra = ["binary"] },
     { name = "pyarrow" },
     { name = "python-dotenv" },
     { name = "requests" },
@@ -129,7 +130,6 @@ dependencies = [
 dev = [
     { name = "import-linter" },
     { name = "mypy" },
-    { name = "psycopg", extra = ["binary"] },
     { name = "pytest" },
     { name = "ruff" },
     { name = "types-requests" },
@@ -137,6 +137,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "psycopg", extras = ["binary"], specifier = ">=3.3.9" },
     { name = "pyarrow", specifier = ">=26.0.1" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
     { name = "requests", specifier = ">=2.34.2" },
@@ -147,7 +148,6 @@ requires-dist = [
 dev = [
     { name = "import-linter", specifier = ">=2.16" },
     { name = "mypy", specifier = ">=2.4.1" },
-    { name = "psycopg", extras = ["binary"], specifier = ">=3.3.9" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "ruff", specifier = ">=0.17.4" },
     { name = "types-requests", specifier = ">=2.33.0.20261030" },

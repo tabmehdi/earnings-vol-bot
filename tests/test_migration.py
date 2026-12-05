@@ -13,8 +13,8 @@ from evbot.domain.orders import OrderIntent, OrderStatus, SpreadLeg
 from evbot.domain.scans import ScanKind
 from evbot.domain.signals import ReasonCode, Verdict
 
-MIGRATION = Path(__file__).parents[1] / "migrations" / "001_initial.sql"
-SQL = MIGRATION.read_text(encoding="utf-8")
+MIGRATIONS = sorted((Path(__file__).parents[1] / "migrations").glob("*.sql"))
+SQL = "\n".join(path.read_text(encoding="utf-8") for path in MIGRATIONS)
 
 # Every Postgres enum mirrors one in the code, value for value.
 CODE_ENUMS: dict[str, type[Enum]] = {
@@ -70,13 +70,14 @@ TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 @pytest.mark.skipif(
     not TEST_DATABASE_URL, reason="TEST_DATABASE_URL is not set (the CI postgres job sets it)"
 )
-def test_the_migration_applies_twice_and_takes_one_row_per_table() -> None:
+def test_the_migrations_apply_twice_and_take_one_row_per_table() -> None:
     psycopg = pytest.importorskip("psycopg")
     with psycopg.connect(TEST_DATABASE_URL, autocommit=True) as connection:
         connection.execute(SQL)
         connection.execute(SQL)  # idempotent: a second run changes nothing and does not fail
 
-        assert connection.execute("select version from schema_migrations").fetchall() == [("001",)]
+        versions = connection.execute("select version from schema_migrations order by 1")
+        assert versions.fetchall() == [(path.name[:3],) for path in MIGRATIONS]
         rls = dict(
             connection.execute(
                 "select relname, relrowsecurity from pg_class "
@@ -140,3 +141,4 @@ def insert_one_row_per_table(connection: object) -> None:
         "candidates, orders_sent, fills, errors) values ('2026-11-19 09:00-05', '2026-11-19', "
         "'2026-11-19 16:00-05', 'finished', 100000.00, 3, 1, 6, 1, 0)"
     )
+    execute("insert into synced_files (name, sha256) values ('trades/sessions.jsonl', 'ab12')")

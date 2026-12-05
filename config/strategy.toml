@@ -94,3 +94,7 @@ signals_dir = "data/signals"
 logs_dir = "data/logs"
 locks_dir = "data/locks"
 trades_dir = "data/trades"
+
+[sync]
+# The database backfill starts here (ADR 0008); positions are always copied.
+since = "2026-11-16"

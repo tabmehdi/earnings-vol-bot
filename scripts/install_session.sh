@@ -3,7 +3,8 @@
 # a systemd timer at [schedule].session_start New York time on weekdays. The session itself
 # skips market holidays and reads each day's open and close (early closes included).
 # It also removes the scan-only timer an older install may have left: the session runs the scan.
-# With DATABASE_URL in .env, it adds a weekday timer at [sync].start for the Postgres sync.
+# With DATABASE_URL in .env, it adds a weekday timer at [sync].start for the Postgres sync;
+# with EVBOT_BACKUP_BUCKET too, pg_dump 17 and a Saturday timer for scripts/backup.sh.
 # Run from the cloned repository as a user with sudo rights:
 #   bash scripts/install_session.sh
 set -euo pipefail
@@ -143,4 +144,58 @@ UNIT
   echo "Sync logs: journalctl -u ${SYNC}.service"
 else
   echo "No DATABASE_URL in .env: the database sync timer is not installed."
+fi
+
+echo "== weekly backup timer"
+BACKUP=evbot-backup
+if grep -q '^DATABASE_URL=' .env && grep -q '^EVBOT_BACKUP_BUCKET=' .env; then
+  # Supabase runs Postgres 17: pg_dump 17 comes from the PostgreSQL (PGDG) apt repository.
+  if ! dpkg -s postgresql-client-17 >/dev/null 2>&1; then
+    sudo apt-get update
+    sudo apt-get install -y postgresql-common
+    sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+    sudo apt-get install -y postgresql-client-17
+  fi
+  /usr/lib/postgresql/17/bin/pg_dump --version
+  if ! command -v gcloud >/dev/null 2>&1; then
+    echo "gcloud is missing: the backup uploads with gcloud storage" >&2
+    exit 1
+  fi
+
+  sudo tee "/etc/systemd/system/${BACKUP}.service" >/dev/null <<UNIT
+[Unit]
+Description=evbot weekly backup: database dump and option chains to Cloud Storage
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=${RUN_USER}
+WorkingDirectory=${REPO_DIR}
+# DATABASE_URL and EVBOT_BACKUP_BUCKET, as plain KEY=value lines.
+EnvironmentFile=${REPO_DIR}/.env
+ExecStart=/usr/bin/env bash ${REPO_DIR}/scripts/backup.sh
+TimeoutStartSec=2h
+UNIT
+
+  sudo tee "/etc/systemd/system/${BACKUP}.timer" >/dev/null <<UNIT
+[Unit]
+Description=Back up the evbot database and option chains on Saturdays at 10:00 New York time
+
+[Timer]
+OnCalendar=Sat *-*-* 10:00:00 America/New_York
+# Missed while the VM was off: run on boot.
+Persistent=true
+Unit=${BACKUP}.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now "${BACKUP}.timer"
+  systemctl list-timers "${BACKUP}.timer" --no-pager
+  echo "Backup logs: journalctl -u ${BACKUP}.service"
+else
+  echo "DATABASE_URL or EVBOT_BACKUP_BUCKET missing in .env: the backup timer is not installed."
 fi

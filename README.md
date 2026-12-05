@@ -25,6 +25,22 @@ Event-driven options trading bot that sells earnings IV crush with long calendar
 - Records are local files: JSONL for signals, orders, positions and sessions; Parquet for option chains and price history.
 - A second timer (16:30 ET) copies the JSONL records to a Postgres replica. The bot never reads the database, so an outage never stops trading; the next run catches up.
 
+## Backups and restore
+Every Saturday at 10:00 ET, `scripts/backup.sh` sends two things to a Cloud Storage bucket:
+- `db/<date>.dump`: a `pg_dump -Fc` of the database's `public` schema, kept for 28 days by a bucket lifecycle rule.
+- `chains/`: a mirror of the option-chain Parquet files. Only new files upload, and nothing in the bucket is ever deleted.
+
+Any failed step exits 1 with a WARNING in journald, and the local dump is deleted only after its upload succeeds.
+
+To restore the database into a fresh Postgres (17 or newer):
+```bash
+gcloud storage cp gs://<bucket>/db/<date>.dump evbot.dump
+# A fresh database already has the public schema: leave that entry out of the restore list.
+pg_restore -l evbot.dump | grep -v ' SCHEMA - public ' > restore.list
+pg_restore --no-owner --no-privileges -L restore.list -d "<new database url>" evbot.dump
+```
+To restore the chains: `gcloud storage rsync -r gs://<bucket>/chains/ data/snapshots/chains`.
+
 ## Project layout
 ```
 src/evbot/

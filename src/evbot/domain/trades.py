@@ -4,6 +4,8 @@ from datetime import datetime
 from evbot.domain.signals import LegPrices
 from evbot.domain.spreads import CalendarSpread
 
+ALPACA_PAPER = "alpaca_paper"  # where every fill before the simulated ones came from (ADR 0009)
+
 
 @dataclass(frozen=True, slots=True)
 class Fill:
@@ -24,6 +26,7 @@ class Fill:
     spot: float | None = None  # the underlying when the fill was seen
     front_fill_price: float | None = None  # what each leg filled at, as the broker reports it
     back_fill_price: float | None = None
+    commission: float = 0.0  # for this fill, both legs; Alpaca paper charged none
 
     def __post_init__(self) -> None:
         if self.quantity <= 0:
@@ -56,6 +59,7 @@ class Position:
     spread_cost: SpreadCostEstimate | None = None  # estimated at entry, from the quotes
     entry_signal_id: str = ""  # the re-check signal that led to the entry
     closed_by_hand_at: datetime | None = None  # seen gone at the broker: closed outside the bot
+    fill_source: str = ALPACA_PAPER  # "sim-<fill model label>" for simulated fills
 
     def __post_init__(self) -> None:
         if self.entry.net_price < 0:

@@ -56,7 +56,7 @@ def _upsert(table: str, key: str, columns: str, *, update: bool = True, **values
     )
 
 
-FILL = "price filled_at order_id front_bid front_ask back_bid back_ask spot front_fill_price back_fill_price"  # noqa: E501
+FILL = "price filled_at order_id front_bid front_ask back_bid back_ask spot front_fill_price back_fill_price commission"  # noqa: E501
 SPREAD = "front_expiry back_expiry strike option_right::option_right"
 
 EVENT_INSERT = _upsert(
@@ -116,7 +116,7 @@ POSITION_UPSERT = _upsert(
     f"{SPREAD} quantity "
     + " ".join(f"{leg}_{name}" for leg in ("entry", "exit") for name in FILL.split())
     + " front_closed_price front_closed_filled_at front_closed_order_id exit_at "
-    "spread_cost_round_trip spread_cost_mid",
+    "spread_cost_round_trip spread_cost_mid fill_source",
 )  # fmt: skip
 PRINT_INSERT = _upsert(
     "calendar_prints", "trade_date, symbol, front_expiry, back_expiry, strike, traded_at, ordinal",
@@ -449,7 +449,7 @@ def _fill_row(prefix: str, fill: Fill | None) -> dict[str, object]:
     return {
         f"{prefix}_price": None if fill is None else fill.net_price,
         f"{prefix}_order_id": None if fill is None else fill.order_id or None,
-        **_fields(prefix, fill, "filled_at spot front_fill_price back_fill_price"),
+        **_fields(prefix, fill, "filled_at spot front_fill_price back_fill_price commission"),
         **_fields(f"{prefix}_front", fill and fill.front, "bid ask"),
         **_fields(f"{prefix}_back", fill and fill.back, "bid ask"),
     }
@@ -476,4 +476,5 @@ def _position_row(position: Position) -> dict[str, object]:
         "exit_at": position.exit_at,
         "spread_cost_round_trip": None if cost is None else cost.round_trip,
         "spread_cost_mid": None if cost is None else cost.mid_debit,
+        "fill_source": position.fill_source,
     }

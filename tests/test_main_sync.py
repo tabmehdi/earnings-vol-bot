@@ -251,7 +251,7 @@ def write_records(root: Path) -> JsonlTradeRepository:
     old_position = replace(POSITION, position_id=OLD_POSITION_ID, entry_signal_id="").close(EXIT)
     local.save_position(old_position)
     strip(root / "trades" / "positions" / f"{OLD_POSITION_ID}.json",
-          "front_closed", "spread_cost", "entry_signal_id")  # fmt: skip
+          "front_closed", "spread_cost", "entry_signal_id", "fill_source")  # fmt: skip
     return local
 
 
@@ -415,6 +415,34 @@ def test_positions_take_their_status_signal_and_fills(connection: Any, tmp_path:
     assert positions == [
         (OLD_POSITION_ID, "closed", None, 2, "o-2", "o-3", None),
         (POSITION_ID, "open", RECHECK_ID, 2, "o-2", None, pytest.approx(0.30)),
+    ]
+
+
+@pytest.mark.postgres
+@needs_postgres
+def test_a_simulated_position_keeps_its_fill_source_and_commissions(
+    connection: Any, tmp_path: Path
+) -> None:
+    local = write_records(tmp_path)
+    simulated = replace(
+        POSITION,
+        position_id="AAPL-2026-11-20-sim",
+        entry=replace(ENTRY, order_id="", commission=2.60),
+        entry_signal_id="",
+        fill_source="sim-prior-2026-12",
+    )
+    local.save_position(simulated.close(replace(EXIT, order_id="", commission=2.60)))
+    main_sync.sync(local, PostgresReplica(connection), SINCE)
+
+    found = rows(
+        connection,
+        "select position_id, fill_source, entry_commission, exit_commission from positions "
+        "order by position_id",
+    )
+    assert found == [
+        (OLD_POSITION_ID, "alpaca_paper", 0.0, 0.0),  # saved before fill sources
+        (POSITION_ID, "alpaca_paper", 0.0, None),
+        ("AAPL-2026-11-20-sim", "sim-prior-2026-12", pytest.approx(2.60), pytest.approx(2.60)),
     ]
 
 

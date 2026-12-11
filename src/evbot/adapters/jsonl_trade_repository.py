@@ -38,7 +38,7 @@ from evbot.domain.signals import (
     Verdict,
 )
 from evbot.domain.spreads import CalendarSpread, Leg, Side
-from evbot.domain.trades import Fill, Position, SpreadCostEstimate
+from evbot.domain.trades import ALPACA_PAPER, Fill, Position, SpreadCostEstimate
 from evbot.ports.errors import RepositoryError
 
 NATURAL = "natural"  # the attempt field of a natural-price order
@@ -619,6 +619,7 @@ def _fill_fields(fill: Fill | None) -> dict[str, Any] | None:
         "spot": fill.spot,
         "front_fill_price": fill.front_fill_price,
         "back_fill_price": fill.back_fill_price,
+        "commission": fill.commission,
     }
 
 
@@ -635,6 +636,7 @@ def _fill(fields: dict[str, Any] | None) -> Fill | None:
         fields.get("spot"),  # these three: absent before fills kept their market
         fields.get("front_fill_price"),
         fields.get("back_fill_price"),
+        fields.get("commission", 0.0),  # absent before simulated fills
     )
 
 
@@ -651,6 +653,7 @@ def _position_fields(position: Position) -> dict[str, Any]:
         "spread_cost": _spread_cost_fields(position.spread_cost),
         "entry_signal_id": position.entry_signal_id,
         "closed_by_hand_at": _time_text(position.closed_by_hand_at),
+        "fill_source": position.fill_source,
     }
 
 
@@ -680,4 +683,5 @@ def _position(fields: dict[str, Any]) -> Position:
         _spread_cost(fields.get("spread_cost")),  # absent before spread-cost estimates
         fields.get("entry_signal_id", ""),  # absent before positions kept their signal
         _time(fields.get("closed_by_hand_at")),  # absent before positions could be
+        fields.get("fill_source", ALPACA_PAPER),  # absent before simulated fills
     )

@@ -340,3 +340,28 @@ def test_an_order_row_saved_before_fills_kept_their_market_still_loads(tmp_path:
     log.write_text(json.dumps(row) + "\n", encoding="utf-8")
 
     assert repo.orders_on(date(2026, 11, 19)) == (working,)
+
+
+def test_a_simulated_position_keeps_its_fill_source_and_commissions(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    position = replace(
+        POSITION, entry=replace(FILL, commission=3.90), fill_source="sim-prior-2026-12"
+    ).close(Fill(2.40, 3, CLOSED, commission=3.90))
+
+    repo.save_position(position)
+
+    assert repo.all_positions() == (position,)
+
+
+def test_a_position_saved_before_simulated_fills_is_alpaca_paper(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    repo.save_position(POSITION)
+    (saved,) = (tmp_path / "trades" / "positions").iterdir()
+    fields = json.loads(saved.read_text(encoding="utf-8"))
+    fields.pop("fill_source")
+    fields["entry"].pop("commission")
+    saved.write_text(json.dumps(fields), encoding="utf-8")
+
+    (loaded,) = repo.open_positions()
+
+    assert loaded.fill_source == "alpaca_paper" and loaded.entry.commission == 0.0

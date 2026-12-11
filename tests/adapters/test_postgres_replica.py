@@ -137,3 +137,28 @@ def test_each_pending_migration_is_applied_and_logged(
 
     assert connection.execute("select to_regclass('probe')::text").fetchone() == ("probe",)
     assert [r.getMessage() for r in caplog.records] == ["applied migration 998_probe.sql"]
+
+
+@pytest.mark.postgres
+@needs_postgres
+def test_migration_003_gives_alpaca_rows_synced_before_it_no_commission(connection: Any) -> None:
+    # Rows as an earlier sync left them: no commission columns filled.
+    columns = "position_id, status, symbol, front_expiry, back_expiry, strike, option_right, "
+    columns += "quantity, entry_price, entry_filled_at, exit_price, exit_filled_at"
+    for position_id, exit_price in (("filled", 2.40), ("by-hand", None)):
+        connection.execute(
+            f"insert into positions ({columns}) values (%s, 'closed', 'AAPL', '2026-11-20', "
+            "'2026-12-18', 100, 'call', 1, 2.10, '2026-11-19 15:46-05', %s, "
+            "'2026-11-20 09:46-05')",
+            (position_id, exit_price),
+        )
+    sql = (MIGRATIONS / "003_fill_source.sql").read_text(encoding="utf-8")
+    backfill = sql[sql.index("update positions") : sql.index(";", sql.index("update positions"))]
+
+    connection.execute(backfill)
+    connection.execute(backfill)  # safe to run twice, as every migration is
+
+    found = connection.execute(
+        "select position_id, entry_commission, exit_commission from positions order by 1"
+    ).fetchall()
+    assert found == [("by-hand", 0.0, None), ("filled", 0.0, 0.0)]

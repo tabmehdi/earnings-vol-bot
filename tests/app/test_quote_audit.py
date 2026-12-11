@@ -221,3 +221,25 @@ def test_the_calendar_prints_are_saved_for_the_day() -> None:
     (printed,) = saved
     assert (printed.spread, printed.traded_at, printed.size) == (BBY, at(15, 48, 46), 3)
     assert printed.debit == pytest.approx(5.95 - 4.45)
+
+
+def test_all_spreads_takes_every_scanned_spread_whatever_its_verdict() -> None:
+    avoided_dks = signal(DKS, leg(6.0, 7.0), leg(6.38, 8.12), Verdict.AVOID)
+    auditor, _ = audit(scan(ScanKind.SCHEDULED, at(15, 25, 5), BBY_SCHEDULED, avoided_dks))
+
+    report = auditor.audit(DAY, START, END, all_spreads=True)
+
+    assert sorted(s.symbol for s in report.signals) == ["BBY", "DKS"]
+
+
+def test_the_scans_can_come_from_another_day_than_the_trades() -> None:
+    # The exits: the previous session's scans, this morning's trades, saved under today.
+    friday = datetime.combine(date(2026, 11, 20), time(15, 25, 5), NY)
+    auditor, history = audit(scan(ScanKind.SCHEDULED, friday, BBY_SCHEDULED))
+    morning = (at(9, 40), at(10, 0))
+
+    report = auditor.audit(DAY, *morning, scan_day=date(2026, 11, 20), all_spreads=True)
+
+    assert [s.symbol for s in report.signals] == ["BBY"]
+    assert {(s, e) for _, s, e in history.asked} == {morning}
+    assert auditor.repository.calendar_prints[-1][0] == DAY  # type: ignore[attr-defined]

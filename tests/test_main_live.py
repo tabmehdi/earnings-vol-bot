@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -30,6 +31,7 @@ from evbot.domain.signals import (
     Verdict,
 )
 from evbot.domain.spreads import CalendarSpread, Leg, Side
+from evbot.ports.errors import TradingCalendarError
 from evbot.scan_lock import ScanLock
 from tests.fakes.ports import FixedClock
 from tests.fixtures.market import AS_OF, FRONT
@@ -486,3 +488,71 @@ def test_the_preview_shows_a_reason_code_as_short_text() -> None:
     text = main_live.format_report(record(signal(Verdict.AVOID, screened, metrics=False)))
 
     assert "no contracts within strike range" in text
+
+
+# The daily quote audit (run before the evening sync)
+
+
+class StubCalendar:
+    closed = False
+
+    def __init__(self, *_: object) -> None:
+        pass
+
+    def open_time(self, day: date) -> datetime:
+        if self.closed:
+            raise TradingCalendarError(f"{day} is not a session")
+        return datetime.combine(day, time(9, 30), NEW_YORK)
+
+    def close_time(self, day: date) -> datetime:
+        return datetime.combine(day, time(16), NEW_YORK)
+
+    def previous_session(self, day: date) -> date:
+        return day - timedelta(days=3)  # Monday's previous session: Friday
+
+
+def run_daily_audit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, calendar: type[StubCalendar]
+) -> list[tuple[object, ...]]:
+    asked: list[tuple[object, ...]] = []
+
+    class StubAudit:
+        def audit(self, day: date, start: datetime, end: datetime, **options: object) -> Any:
+            asked.append((day, start, end, options))
+            return AuditReport(day, start, end, ())
+
+    monkeypatch.setattr(main_live, "load_dotenv", lambda *_: False)
+    monkeypatch.setenv("ALPACA_API_KEY", "key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
+    monkeypatch.setattr(main_live, "load_config", lambda: config_in(tmp_path))
+    monkeypatch.setattr(main_live, "AlpacaTradingCalendar", calendar)
+    monkeypatch.setattr(main_live, "build_quote_audit", lambda *_: StubAudit())
+    main_live.main(["quote-audit", "--daily", "--date", "2026-11-23"])
+    return asked
+
+
+def test_the_daily_audit_runs_the_exit_and_entry_windows_on_every_spread(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    monday, friday = date(2026, 11, 23), date(2026, 11, 20)
+
+    exits, entries = run_daily_audit(monkeypatch, tmp_path, StubCalendar)
+
+    def ny(hour: int, minute: int) -> datetime:
+        return datetime.combine(monday, time(hour, minute), NEW_YORK)
+
+    assert exits == (monday, ny(9, 40), ny(10, 0), {"scan_day": friday, "all_spreads": True})
+    assert entries == (monday, ny(15, 15), ny(15, 55), {"all_spreads": True})
+    out = capsys.readouterr().out
+    assert "quote audit 2026-11-23 exits 09:40-10:00: 0 calendars" in out
+    assert "quote audit 2026-11-23 entries 15:15-15:55: 0 calendars" in out
+
+
+def test_the_daily_audit_does_nothing_on_a_day_without_a_session(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    class Holiday(StubCalendar):
+        closed = True
+
+    assert run_daily_audit(monkeypatch, tmp_path, Holiday) == []
+    assert "2026-11-23 is not a trading session" in capsys.readouterr().out

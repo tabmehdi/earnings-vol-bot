@@ -3,7 +3,8 @@
 # a systemd timer at [schedule].session_start New York time on weekdays. The session itself
 # skips market holidays and reads each day's open and close (early closes included).
 # It also removes the scan-only timer an older install may have left: the session runs the scan.
-# With DATABASE_URL in .env, it adds a weekday timer at [sync].start for the Postgres sync;
+# With DATABASE_URL in .env, it adds a weekday timer at [sync].start for the day's quote audit
+# and then the Postgres sync;
 # with EVBOT_BACKUP_BUCKET too, pg_dump 17 and a Saturday timer for scripts/backup.sh.
 # Run from the cloned repository as a user with sudo rights:
 #   bash scripts/install_session.sh
@@ -119,6 +120,9 @@ After=network-online.target
 Type=oneshot
 User=${RUN_USER}
 WorkingDirectory=${REPO_DIR}
+# The day's quote audit first, so its calendar prints sync the same evening; '-': a failed
+# audit never stops the sync.
+ExecStartPre=-${REPO_DIR}/.venv/bin/python -m evbot.main_live quote-audit --daily
 ExecStart=${REPO_DIR}/.venv/bin/python -m evbot.main_sync
 # A failure (database down) is retried by the next run; nothing restarts it sooner.
 TimeoutStartSec=30min

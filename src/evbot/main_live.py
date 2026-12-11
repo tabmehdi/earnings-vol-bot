@@ -8,7 +8,7 @@ import signal
 import sys
 from collections import Counter
 from collections.abc import Sequence
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from types import FrameType
 
@@ -44,6 +44,7 @@ from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.sessions import SessionRecord
 from evbot.domain.signals import FilterResult, ReasonCode, Signal, Verdict
 from evbot.domain.snapshots import DataFeeds
+from evbot.ports.errors import TradingCalendarError
 from evbot.scan_lock import ScanLock
 from evbot.strategy.evaluator import SignalEvaluator
 from evbot.strategy.fill_model import FillModel, QuoteCheck
@@ -455,17 +456,28 @@ def main(argv: Sequence[str] | None = None) -> None:
         "quote-audit",
         help="compare the quotes a day's scans recorded with the trades printed; reads only",
     )
-    audit_command.add_argument("--date", required=True, type=date.fromisoformat)
+    audit_command.add_argument("--date", type=date.fromisoformat, help="default today")
     audit_command.add_argument("--symbols", help="comma-separated; any verdict")
     audit_command.add_argument("--window", default="15:15-15:55", help="New York, HH:MM-HH:MM")
+    audit_command.add_argument(
+        "--daily",
+        action="store_true",
+        help="the day's two windows on every scanned spread: the entries (close - 45 to "
+        "close - 5, today's scans) and the exits (open + 10 to open + 30, the previous "
+        "session's scans); prints a summary",
+    )
     args = parser.parse_args(argv)
     if args.command == "quote-audit":
+        day = args.date or MarketClock().now().astimezone(NEW_YORK).date()
+        if args.daily:
+            _run_daily_audit(parser, day)
+            return
         try:
             window = parse_window(args.window)
         except ValueError as error:
             parser.error(str(error))
         symbols = parse_tickers(args.symbols) if args.symbols else None
-        _run_quote_audit(parser, args.date, window, symbols)
+        _run_quote_audit(parser, day, window, symbols)
         return
     tickers = None
     if args.command == "preview" and args.tickers is not None:
@@ -487,17 +499,67 @@ def main(argv: Sequence[str] | None = None) -> None:
         _run_preview(config, key_id, secret_key, fred_key, tickers, args.limit)
 
 
+# The daily audit's windows, around the entries and around the exits.
+ENTRY_WINDOW = (timedelta(minutes=45), timedelta(minutes=5))  # before the close
+EXIT_WINDOW = (timedelta(minutes=10), timedelta(minutes=30))  # after the open
+
+
+def _run_daily_audit(parser: argparse.ArgumentParser, day: date) -> None:
+    key_id, secret_key = _alpaca_keys(parser)
+    config = load_config()
+    market = config.market_data
+    with requests.Session() as session:
+        http = build_http(market, session, market.alpaca_requests_per_minute)
+        calendar = AlpacaTradingCalendar(http, market.trading_base_url, key_id, secret_key)
+        try:
+            opens, closes = calendar.open_time(day), calendar.close_time(day)
+        except TradingCalendarError:
+            print(f"{day} is not a trading session; nothing to audit")
+            return
+        auditor = build_quote_audit(config, session, key_id, secret_key)
+        exits = auditor.audit(
+            day,
+            opens + EXIT_WINDOW[0],
+            opens + EXIT_WINDOW[1],
+            scan_day=calendar.previous_session(day),
+            all_spreads=True,
+        )
+        entries = auditor.audit(
+            day, closes - ENTRY_WINDOW[0], closes - ENTRY_WINDOW[1], all_spreads=True
+        )
+    print(format_audit_summary("exits", exits))
+    print(format_audit_summary("entries", entries))
+
+
+def format_audit_summary(name: str, report: AuditReport) -> str:
+    contracts = [c for audited in report.signals for c in (audited.front, audited.back)]
+    traded = sum(bool(c.trades) for c in contracts)
+    failed = sum(c.trades is None for c in contracts)
+    prints = sum(len(audited.prints) for audited in report.signals)
+    return (
+        f"quote audit {report.day} {name} {report.start.astimezone(NEW_YORK):%H:%M}-"
+        f"{report.end.astimezone(NEW_YORK):%H:%M}: {len(report.signals)} calendars, "
+        f"{traded} of {len(contracts)} contracts traded ({failed} unreadable), "
+        f"{prints} calendar prints saved"
+    )
+
+
+def _alpaca_keys(parser: argparse.ArgumentParser) -> tuple[str, str]:
+    load_dotenv(".env")  # explicit: the default search fails for code read from stdin
+    key_id = os.environ.get("ALPACA_API_KEY")
+    secret_key = os.environ.get("ALPACA_SECRET_KEY")
+    if not key_id or not secret_key:
+        parser.error("set ALPACA_API_KEY and ALPACA_SECRET_KEY in the environment or .env")
+    return key_id, secret_key
+
+
 def _run_quote_audit(
     parser: argparse.ArgumentParser,
     day: date,
     window: tuple[time, time],
     symbols: tuple[str, ...] | None,
 ) -> None:
-    load_dotenv(".env")  # explicit: the default search fails for code read from stdin
-    key_id = os.environ.get("ALPACA_API_KEY")
-    secret_key = os.environ.get("ALPACA_SECRET_KEY")
-    if not key_id or not secret_key:
-        parser.error("set ALPACA_API_KEY and ALPACA_SECRET_KEY in the environment or .env")
+    key_id, secret_key = _alpaca_keys(parser)
     start, end = (datetime.combine(day, moment, NEW_YORK) for moment in window)
     config = load_config()
     with requests.Session() as session:

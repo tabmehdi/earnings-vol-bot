@@ -102,10 +102,16 @@ class QuoteAudit:
         start: datetime,
         end: datetime,
         symbols: Sequence[str] | None = None,
+        scan_day: date | None = None,
+        all_spreads: bool = False,
     ) -> AuditReport:
-        """Every spread of a RECOMMENDED signal that day, or with symbols, every spread of those
-        symbols whatever its verdict. Each contract's trades are fetched once."""
-        scans = self.repository.scans_on(day)
+        """The trades of day between start and end, for every spread of a RECOMMENDED signal
+        in the scans of scan_day (day by default); with symbols, every spread of those symbols,
+        with all_spreads every spread, whatever the verdict. Each contract's trades are fetched
+        once. The calendar prints found replace those of the same symbols on day.
+        shortcut: a symbol audited in two windows of one day keeps the last window's prints;
+        it would need a report on each of two sessions in a row."""
+        scans = self.repository.scans_on(scan_day or day)
         wanted = {s.upper() for s in symbols} if symbols else None
         spreads: dict[CalendarSpread, None] = {}
         for scan in scans:
@@ -115,7 +121,7 @@ class QuoteAudit:
                 if wanted is not None:
                     chosen = signal.event.symbol in wanted
                 else:
-                    chosen = signal.verdict is Verdict.RECOMMENDED
+                    chosen = all_spreads or signal.verdict is Verdict.RECOMMENDED
                 if chosen:
                     spreads.setdefault(signal.spread)
         fetched: dict[OptionContract, tuple[tuple[OptionTrade, ...] | None, str]] = {}

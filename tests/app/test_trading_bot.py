@@ -137,6 +137,7 @@ class ScriptedQuotes:
     fetched: list[datetime] = field(default_factory=list)
     failing_until: datetime | None = None  # leg quotes fail before this time
     marked: list[datetime] = field(default_factory=list)  # when marks were fetched
+    spots: list[datetime] = field(default_factory=list)  # when the spot was fetched
 
     def screen(self, symbols: Any) -> dict[str, str]:
         return {}
@@ -148,6 +149,7 @@ class ScriptedQuotes:
         return self.inner.get_history(symbol, end, bars)
 
     def get_spot(self, symbol: str) -> Any:
+        self.spots.append(self.clock.now())
         return self.inner.get_spot(symbol)
 
     def get_quotes(self, contracts: Any) -> Any:
@@ -746,8 +748,9 @@ def test_a_failed_exit_quote_fetch_is_saved_with_no_legs() -> None:
     h.bot.run_session()
 
     (mark,) = rejected(h)
-    assert (mark.front, mark.back) == (None, None)
+    assert (mark.front, mark.back, mark.spot) == (None, None, None)
     assert mark.reason == "no quotes: leg quotes: HTTP 503"
+    assert at(THU, 9, 45) not in market.spots  # no spot asked while the quotes were failing
     assert closed(h).exit is not None  # closed on the next minute's quote
 
 

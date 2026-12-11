@@ -167,13 +167,15 @@ class TradingBot:
         reason: str,
     ) -> None:
         logger.warning("%s: not closed yet: %s", position.position_id, reason)
+        # No quotes came back: the source is likely down, and a spot fetch would only wait too.
+        spot = None if front is None else self.account.spot(position.symbol)
         mark = LegMark(
             self.clock.now(),
             MarkPurpose.EXIT_REJECTED,
             position.spread,
             None if front is None else leg_prices(front),
             None if back is None else leg_prices(back),
-            self.account.spot(position.symbol),
+            spot,
             reason,
             position_id=position.position_id,
         )

@@ -15,7 +15,6 @@ from types import FrameType
 import requests
 from dotenv import load_dotenv
 
-from evbot.adapters.alpaca_broker import AlpacaBroker
 from evbot.adapters.alpaca_market_data import AlpacaMarketData, occ_symbol
 from evbot.adapters.alpaca_option_trades import AlpacaOptionTradeHistory
 from evbot.adapters.alpaca_trading_calendar import AlpacaTradingCalendar
@@ -26,8 +25,7 @@ from evbot.adapters.market_clock import MarketClock
 from evbot.adapters.nasdaq_earnings_calendar import NasdaqEarningsCalendar
 from evbot.adapters.parquet_snapshot_store import ParquetSnapshotStore
 from evbot.adapters.rate_limiter import TokenBucket
-from evbot.app.execution import ExecutionService
-from evbot.app.market_snapshot import MarketSnapshots
+from evbot.app.paper_account import PaperAccount
 from evbot.app.quote_audit import (
     AuditReport,
     ContractAudit,
@@ -46,9 +44,9 @@ from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.sessions import SessionRecord
 from evbot.domain.signals import FilterResult, ReasonCode, Signal, Verdict
 from evbot.domain.snapshots import DataFeeds
-from evbot.ports.errors import BrokerError
 from evbot.scan_lock import ScanLock
 from evbot.strategy.evaluator import SignalEvaluator
+from evbot.strategy.fill_model import FillModel, QuoteCheck
 from evbot.strategy.filters import (
     AvgVolumeFilter,
     IvRvFilter,
@@ -58,7 +56,6 @@ from evbot.strategy.filters import (
 )
 from evbot.strategy.implied_vol import ImpliedVolSolver
 from evbot.strategy.metrics import MetricsCalculator
-from evbot.strategy.pricing import ExitQuoteCheck, MidWalkPolicy
 from evbot.strategy.rates import ConstantRate
 from evbot.strategy.risk import RiskManager
 from evbot.strategy.selection import SpreadSelector
@@ -135,36 +132,6 @@ def build_market_data(
     )
 
 
-# Both legs, the back alone (expired front), the spot quote, the spot's trade fallback.
-SNAPSHOT_CALLS = 4
-
-
-def build_snapshots(
-    config: StrategyConfig,
-    clock: MarketClock,
-    session: requests.Session,
-    key_id: str,
-    secret_key: str,
-) -> MarketSnapshots:
-    """Best-effort market snapshots for the records, on a client that cannot slow the bot: a
-    short timeout, no retries, and a rate budget of its own that is never waited for."""
-    market = config.market_data
-    http = RequestsJsonHttpClient(
-        session,
-        market.snapshot_timeout_seconds,
-        max_retries=0,
-        backoff_seconds=market.backoff_seconds,
-        limiter=TokenBucket(market.snapshot_requests_per_minute, capacity=SNAPSHOT_CALLS),
-        wait_for_limit=False,
-    )
-    return MarketSnapshots(
-        build_market_data(config, clock, http, key_id, secret_key),
-        clock,
-        # requests applies the timeout to the connect and to the read, separately.
-        budget_seconds=SNAPSHOT_CALLS * 2 * market.snapshot_timeout_seconds,
-    )
-
-
 def build_scanner(
     config: StrategyConfig,
     clock: MarketClock,
@@ -208,58 +175,39 @@ def build_rates(
     return FredRiskFreeRate(http, config.fred_url, config.fred_series, api_key)
 
 
-def build_trading_bot(
-    config: StrategyConfig,
-    clock: MarketClock,
-    scanner: Scanner,
-    alpaca_http: RequestsJsonHttpClient,
-    key_id: str,
-    secret_key: str,
-    paper: bool,
-    snapshots: MarketSnapshots,
-) -> TradingBot:
-    """Raises BrokerError unless paper trading is configured."""
-    execution_config = config.execution
-    broker = AlpacaBroker(
-        alpaca_http, clock, config.market_data.trading_base_url, key_id, secret_key, paper
+def build_trading_bot(config: StrategyConfig, clock: MarketClock, scanner: Scanner) -> TradingBot:
+    execution, fills = config.execution, config.fills
+    model = FillModel(
+        fills.label,
+        fills.tight_below,
+        fills.wide_above,
+        fills.alpha_tight,
+        fills.alpha_medium,
+        fills.alpha_wide,
+        fills.package_discount,
+        fills.commission_per_contract,
     )
-    pricing = MidWalkPolicy(
-        execution_config.walk_steps,
-        execution_config.walk_step_seconds,
-        execution_config.entry_cap_fraction,
-    )
-    execution = ExecutionService(
-        broker,
-        scanner.market_data,
-        pricing,
-        scanner.repository,
-        clock,
-        execution_config.max_quote_drift_pct,
-        execution_config.order_lookup_attempts,
-        execution_config.order_lookup_gap_seconds,
-        snapshots,
-        ExitQuoteCheck(execution_config.bad_quote_ratio, execution_config.quote_jump),
-        execution_config.bad_quote_wait_seconds,
-        execution_config.max_close_debit,
+    account = PaperAccount(
+        scanner.market_data, scanner.repository, clock, model, fills.starting_equity
     )
     return TradingBot(
         clock,
         scanner.trading_calendar,
         scanner,
-        execution,
-        broker,
+        account,
         scanner.market_data,
         scanner.repository,
         scanner.scheduler,
-        FixedRiskSizer(execution_config.max_risk_per_trade_pct, execution_config.max_contracts),
+        FixedRiskSizer(execution.max_risk_per_trade_pct, execution.max_contracts),
         RiskManager(
-            execution_config.max_spread_cost_pct,
-            execution_config.max_open_positions,
-            execution_config.max_committed_pct,
+            execution.max_spread_cost_pct,
+            execution.max_open_positions,
+            execution.max_committed_pct,
             config.risk.enforce_spread_cost,
             config.risk.min_debit,
             config.risk.enforce_min_debit,
         ),
+        QuoteCheck(fills.bad_quote_ratio, config.market_data.max_quote_age_seconds),
         session_settings(config),
     )
 
@@ -273,11 +221,7 @@ def session_settings(config: StrategyConfig) -> SessionSettings:
         entry_cutoff_minutes_before_close=schedule.entry_cutoff_minutes_before_close,
         recheck_count=schedule.recheck_count,
         recheck_gap_seconds=schedule.recheck_gap_seconds,
-        max_exit_walks=schedule.max_exit_walks,
-        exit_natural_at=time.fromisoformat(schedule.exit_natural_at),
-        exit_hard_stop=time.fromisoformat(schedule.exit_hard_stop),
-        natural_retry_seconds=schedule.natural_retry_seconds,
-        max_exit_walks_per_session=schedule.max_exit_walks_per_session,
+        quote_retry_seconds=config.fills.quote_retry_seconds,
     )
 
 
@@ -496,7 +440,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="evbot.main_live")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser(
-        "session", help="the trading day: exits, scan and paper entries; logs to the logs folder"
+        "session",
+        help="the trading day on the simulated paper account: exits, scan and entries; logs to "
+        "the logs folder",
     )
     preview_command = commands.add_parser(
         "preview", help="run this scan's earnings tickers and print the table; never trades"
@@ -625,16 +571,7 @@ def _run_session(
             scanner = build_scanner(
                 config, clock, alpaca_http, nasdaq_http, key_id, secret_key, rates
             )
-            paper = os.environ.get("ALPACA_PAPER", "").lower() == "true"
-            snapshots = build_snapshots(config, clock, alpaca_session, key_id, secret_key)
-            try:
-                bot = build_trading_bot(
-                    config, clock, scanner, alpaca_http, key_id, secret_key, paper, snapshots
-                )
-            except BrokerError as error:
-                status = "config_error"
-                logger.error("%s", error)
-                raise SystemExit(2) from None
+            bot = build_trading_bot(config, clock, scanner)
             bot.run_session()
             equity = bot.equity()
         status = "finished"

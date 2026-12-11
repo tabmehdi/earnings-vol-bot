@@ -5,6 +5,7 @@ from evbot.domain.signals import LegPrices
 from evbot.domain.spreads import CalendarSpread
 
 ALPACA_PAPER = "alpaca_paper"  # where every fill before the simulated ones came from (ADR 0009)
+SIMULATED = "sim-"  # a simulated position's fill_source: this, then its fill model's label
 
 
 @dataclass(frozen=True, slots=True)

@@ -7,6 +7,7 @@ from datetime import datetime
 from evbot.domain.options import OptionContract, OptionQuote, OptionRight
 from evbot.domain.orders import OrderIntent
 from evbot.domain.spreads import CalendarSpread, Leg, Side
+from evbot.domain.trades import SIMULATED
 
 CENT_TOLERANCE = 1e-9  # so 2.1000000000000005 rounds as 2.10, not 2.11
 
@@ -39,7 +40,7 @@ class FillModel:
 
     @property
     def fill_source(self) -> str:
-        return f"sim-{self.label}"
+        return f"{SIMULATED}{self.label}"
 
     def alpha(self, quote: OptionQuote) -> float:
         spread_pct = quote.spread_pct

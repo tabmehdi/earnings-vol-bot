@@ -3,10 +3,10 @@ import signal as os_signal
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
-import requests
 
 from evbot import main_live
 from evbot.app.quote_audit import (
@@ -30,7 +30,6 @@ from evbot.domain.signals import (
     Verdict,
 )
 from evbot.domain.spreads import CalendarSpread, Leg, Side
-from evbot.ports.errors import BrokerError
 from evbot.scan_lock import ScanLock
 from tests.fakes.ports import FixedClock
 from tests.fixtures.market import AS_OF, FRONT
@@ -269,12 +268,8 @@ class StubBot:
         return 100_000.0
 
 
-def run_session_command(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bot: StubBot | Exception
-) -> None:
+def run_session_command(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bot: StubBot) -> None:
     def build(*_: object) -> StubBot:
-        if isinstance(bot, Exception):
-            raise bot
         return bot
 
     monkeypatch.setattr(main_live, "build_trading_bot", build)
@@ -304,16 +299,6 @@ def test_a_crashed_session_exits_1_so_systemd_restarts_it(
 
     assert exit_info.value.code == 1
     assert "session boom" in session_log(tmp_path)
-
-
-def test_refusing_live_trading_exits_2_so_systemd_does_not_restart(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    with pytest.raises(SystemExit) as exit_info:
-        run_session_command(monkeypatch, tmp_path, BrokerError("only trades the paper account"))
-
-    assert exit_info.value.code == 2
-    assert "paper" in session_log(tmp_path)
 
 
 def test_a_second_session_the_same_day_exits_cleanly(
@@ -381,7 +366,7 @@ def test_the_audit_report_shows_quotes_trades_prints_and_the_width_table() -> No
     assert "BBY back" in table and "2.18" in table and "0.10" in table
 
 
-def test_quote_audit_prints_the_report_and_never_builds_a_broker(
+def test_quote_audit_prints_the_report(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     asked: list[tuple[object, ...]] = []
@@ -391,14 +376,10 @@ def test_quote_audit_prints_the_report_and_never_builds_a_broker(
             asked.append((*arguments, options))
             return audited_report()
 
-    def no_broker(*_: object) -> None:
-        raise AssertionError("quote-audit must not build a broker")
-
     monkeypatch.setattr(main_live, "load_dotenv", lambda *_: False)
     monkeypatch.setenv("ALPACA_API_KEY", "key")
     monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
     monkeypatch.setattr(main_live, "load_config", lambda: config_in(tmp_path))
-    monkeypatch.setattr(main_live, "AlpacaBroker", no_broker)
     monkeypatch.setattr(main_live, "build_quote_audit", lambda *_: StubAudit())
 
     main_live.main(["quote-audit", "--date", "2026-11-23", "--symbols", "bby,dks"])
@@ -445,16 +426,6 @@ def test_a_crashed_session_still_writes_its_line(
     assert line["errors"] == 1  # the logged traceback
 
 
-def test_a_configuration_error_writes_its_line(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    with pytest.raises(SystemExit):
-        run_session_command(monkeypatch, tmp_path, BrokerError("only trades the paper account"))
-
-    (line,) = session_lines(tmp_path)
-    assert line["status"] == "config_error" and line["equity"] is None
-
-
 def test_a_session_that_finds_another_running_writes_its_line(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -467,24 +438,24 @@ def test_a_session_that_finds_another_running_writes_its_line(
     assert line["status"] == "already_running"
 
 
-# The snapshot budget, and a session stopped by systemd
+# The wiring
 
 
-def test_a_snapshot_is_skipped_15_seconds_before_the_deadline() -> None:
-    # Worst case: 4 calls, each up to a connect and a read timeout of 2 s: 16 s.
-    clock = FixedClock(STARTED)
-    snapshots = main_live.build_snapshots(
-        load_config(),
-        clock,
-        requests.Session(),
-        "key",
-        "secret",  # type: ignore[arg-type]
+def test_the_bot_trades_the_paper_account_with_the_configured_fill_model() -> None:
+    config = load_config()
+    scanner = SimpleNamespace(
+        market_data=None, repository=None, trading_calendar=None, scheduler=None
     )
 
-    taken = snapshots.take(SPREAD, STARTED + timedelta(seconds=15))
+    bot = main_live.build_trading_bot(config, FixedClock(STARTED), scanner)  # type: ignore[arg-type]
 
-    assert snapshots.budget_seconds == 16.0
-    assert (taken.front, taken.back, taken.spot) == (None, None, None)
+    assert bot.account.model.fill_source == "sim-prior-2026-12"
+    assert bot.account.starting_equity == 100_000
+    assert bot.quote_check.max_quote_age_seconds == config.market_data.max_quote_age_seconds
+    assert bot.settings.quote_retry_seconds == 60
+
+
+# A session stopped by systemd
 
 
 class TerminatedBot(StubBot):

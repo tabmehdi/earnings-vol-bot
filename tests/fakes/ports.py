@@ -6,7 +6,6 @@ from zoneinfo import ZoneInfo
 from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent
 from evbot.domain.options import OptionContract, OptionQuote
-from evbot.domain.orders import OrderTicket
 from evbot.domain.prices import PriceHistory
 from evbot.domain.scans import ScanRecord
 from evbot.domain.sessions import SessionRecord
@@ -158,14 +157,10 @@ class InMemorySnapshotStore:
 @dataclass(slots=True)
 class InMemoryTradeRepository:
     scans: list[ScanRecord] = field(default_factory=list)
-    orders: list[OrderTicket] = field(default_factory=list)
     positions: dict[str, Position] = field(default_factory=dict)
     earnings: list[tuple[date, tuple[EarningsEvent, ...]]] = field(default_factory=list)
     calendar_prints: list[tuple[date, tuple[CalendarPrint, ...]]] = field(default_factory=list)
     sessions: list[SessionRecord] = field(default_factory=list)
-
-    def orders_on(self, day: date) -> tuple[OrderTicket, ...]:
-        return tuple(o for o in self.orders if o.submitted_at.astimezone(NEW_YORK).date() == day)
 
     def save_earnings(self, seen_on: date, events: Sequence[EarningsEvent]) -> None:
         self.earnings.append((seen_on, tuple(events)))

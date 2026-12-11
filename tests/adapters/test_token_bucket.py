@@ -16,9 +16,9 @@ class FakeTime:
         self.now += seconds
 
 
-def bucket(rate: int, capacity: int | None = None) -> tuple[TokenBucket, FakeTime]:
+def bucket(rate: int) -> tuple[TokenBucket, FakeTime]:
     fake = FakeTime()
-    return TokenBucket(rate, capacity, monotonic=fake.monotonic, sleep=fake.sleep), fake
+    return TokenBucket(rate, monotonic=fake.monotonic, sleep=fake.sleep), fake
 
 
 def test_a_short_burst_up_to_capacity_does_not_wait() -> None:
@@ -76,12 +76,3 @@ def test_a_low_rate_still_allows_one_request_at_once() -> None:
 def test_rejects_a_non_positive_rate() -> None:
     with pytest.raises(ValueError):
         TokenBucket(0)
-
-
-def test_try_acquire_takes_a_token_or_says_no_without_waiting() -> None:
-    limiter, fake = bucket(180)  # capacity 3
-
-    taken = [limiter.try_acquire() for _ in range(4)]
-
-    assert taken == [True, True, True, False]
-    assert fake.waits == []

@@ -13,7 +13,6 @@ back_min_gap_days = 21  # ...and at least this many days after the front
 [schedule]
 entry_minutes_before_close = 15
 exit_minutes_after_open = 15
-scan_start = "15:25"            # New York time; the scan-only timer (Phase 4)
 session_start = "09:00"         # New York time; the trading session starts here (Phase 5)
 scan_minutes_before_close = 35
 entry_cutoff_minutes_before_close = 5   # no entry after this; exits retry a bad quote until then

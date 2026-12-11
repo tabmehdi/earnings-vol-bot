@@ -4,7 +4,6 @@ from typing import Protocol
 
 from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent
-from evbot.domain.orders import OrderTicket
 from evbot.domain.scans import ScanRecord
 from evbot.domain.sessions import SessionRecord
 from evbot.domain.trades import Position
@@ -30,10 +29,6 @@ class TradeRepository(Protocol):
 
     def save_session(self, record: SessionRecord) -> None:
         """Appends one session run."""
-        ...
-
-    def orders_on(self, day: date) -> tuple[OrderTicket, ...]:
-        """Order states saved for orders submitted on day (New York), in saving order."""
         ...
 
     def save_position(self, position: Position) -> None:

@@ -792,7 +792,7 @@ def test_a_filled_entry_counts_one_fill_and_no_order() -> None:
 
     counts = count_day(h.repository, THU)
     assert (counts.scans, counts.candidates) == (3, 1)  # scheduled + 2 re-checks; AAPL
-    assert (counts.orders_sent, counts.fills) == (0, 1)
+    assert counts.fills == 1
 
 
 # Started mid-day (the switch-over day)

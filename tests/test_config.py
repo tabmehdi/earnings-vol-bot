@@ -80,7 +80,6 @@ def test_default_config_loads_market_data_and_storage(monkeypatch: pytest.Monkey
     assert config.storage.signals_dir == "data/signals"
     assert config.storage.logs_dir == "data/logs"
     assert config.storage.locks_dir == "data/locks"
-    assert config.schedule.scan_start == "15:25"
 
 
 def test_default_config_loads_session_and_execution(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -14,8 +14,8 @@ class Fill:
     A legged exit's net is the back sale minus the front buy-back, which can be negative.
     A single leg's fill (Position.front_closed) is priced per contract of that leg.
 
-    front and back hold each leg's market when the fill was seen, so paper fills can later
-    be compared with what a real fill at those quotes would have cost.
+    front and back hold each leg's market when the fill was seen (for a simulated fill, the
+    quotes it was priced from), so a fill can later be repriced at other assumptions.
     """
 
     net_price: float

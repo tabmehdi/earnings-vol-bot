@@ -32,18 +32,6 @@ class JsonGetter(Protocol):
     ) -> Any: ...
 
 
-class JsonSender(JsonGetter, Protocol):
-    """Adds requests that change something (orders). They are sent once, never retried."""
-
-    def send(
-        self,
-        method: str,
-        url: str,
-        body: Mapping[str, Any] | None = None,
-        headers: Mapping[str, str] | None = None,
-    ) -> Any: ...
-
-
 class RequestsJsonHttpClient:
     def __init__(
         self,
@@ -53,17 +41,13 @@ class RequestsJsonHttpClient:
         backoff_seconds: float,
         sleep: Callable[[float], None] = time.sleep,
         limiter: RateLimiter | None = None,
-        wait_for_limit: bool = True,
     ) -> None:
-        """wait_for_limit False: a call that finds no rate-limit token is not made (it raises
-        HttpRequestError) instead of waiting, for best-effort calls that must never delay."""
         self._session = session
         self._timeout = timeout
         self._max_retries = max_retries
         self._backoff_seconds = backoff_seconds
         self._sleep = sleep
         self._limiter = limiter
-        self._wait_for_limit = wait_for_limit
         self._request_count = 0
 
     @property
@@ -81,7 +65,7 @@ class RequestsJsonHttpClient:
         last_body = ""
         for attempt in range(self._max_retries + 1):
             retry_after: float | None = None
-            self._take_token(url)
+            self._take_token()
             self._request_count += 1
             try:
                 response = self._session.get(
@@ -99,31 +83,9 @@ class RequestsJsonHttpClient:
                 self._sleep(retry_after or self._backoff_seconds * 2**attempt)
         raise HttpRequestError(failure, last_status, last_body)
 
-    def send(
-        self,
-        method: str,
-        url: str,
-        body: Mapping[str, Any] | None = None,
-        headers: Mapping[str, str] | None = None,
-    ) -> Any:
-        # One attempt only: a retried order could reach the broker twice.
-        self._take_token(url)
-        self._request_count += 1
-        try:
-            response = self._session.request(
-                method, url, json=body, headers=headers, timeout=self._timeout
-            )
-        except (requests.ConnectionError, requests.Timeout) as error:
-            raise HttpRequestError(f"{type(error).__name__} calling {url}") from error
-        return self._decoded(response, url)
-
-    def _take_token(self, url: str) -> None:
-        if self._limiter is None:
-            return
-        if self._wait_for_limit:
+    def _take_token(self) -> None:
+        if self._limiter is not None:
             self._limiter.acquire()
-        elif not self._limiter.try_acquire():
-            raise HttpRequestError(f"rate limit reached; {url} not called")
 
     @staticmethod
     def _decoded(response: requests.Response, url: str) -> Any:

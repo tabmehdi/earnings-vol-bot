@@ -627,7 +627,7 @@ def _record_session(
                 equity,
                 counts.scans,
                 counts.candidates,
-                counts.orders_sent,
+                0,  # orders_sent: the session sends none since simulated fills (ADR 0009)
                 counts.fills,
                 errors,
             )

@@ -27,7 +27,6 @@ class StructureConfig:
 class ScheduleConfig:
     entry_minutes_before_close: int
     exit_minutes_after_open: int
-    scan_start: str
     session_start: str
     scan_minutes_before_close: int
     entry_cutoff_minutes_before_close: int

@@ -91,6 +91,24 @@ enforce_spread_cost = false
 min_debit = 0.50               # mid debit per spread; below it a calendar is not opened
 enforce_min_debit = true
 
+[fills]
+# Simulated fills (ADR 0009). Each leg trades alpha of its half-spread away from its mid; a
+# calendar gets package_discount of that cost. alpha by the leg's spread as a share of its
+# mid. A prior from Muravyev & Pearson (RFS 2020) and a practitioner fill ladder, not yet
+# calibrated: change label with any number here, positions keep it as fill_source.
+label = "prior-2026-12"
+tight_below = 0.05             # spread % of mid under this: alpha_tight
+wide_above = 0.15              # over this: alpha_wide; in between: alpha_medium
+alpha_tight = 0.55
+alpha_medium = 0.65
+alpha_wide = 0.75
+package_discount = 0.8
+commission_per_contract = 0.65 # per contract of each leg, at entry and at exit
+starting_equity = 100000
+# A close whose natural credit is under this share of its mid is not believed (DOCU case).
+bad_quote_ratio = 0.10
+quote_retry_seconds = 60       # a bad quote is fetched again this often
+
 [storage]
 snapshot_dir = "data/snapshots"
 signals_dir = "data/signals"

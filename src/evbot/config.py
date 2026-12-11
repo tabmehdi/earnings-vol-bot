@@ -113,6 +113,21 @@ class RiskConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class FillsConfig:
+    label: str
+    tight_below: float
+    wide_above: float
+    alpha_tight: float
+    alpha_medium: float
+    alpha_wide: float
+    package_discount: float
+    commission_per_contract: float
+    starting_equity: float
+    bad_quote_ratio: float
+    quote_retry_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
 class SyncConfig:
     since: str  # ISO date: the first day of records copied to the database
     start: str  # HH:MM New York: when the installer's timer runs the sync on weekdays
@@ -129,6 +144,7 @@ class StrategyConfig:
     storage: StorageConfig
     execution: ExecutionConfig
     risk: RiskConfig
+    fills: FillsConfig
     sync: SyncConfig
 
 
@@ -151,5 +167,6 @@ def load_config(path: Path | None = None) -> StrategyConfig:
         storage=StorageConfig(**raw["storage"]),
         execution=ExecutionConfig(**raw["execution"]),
         risk=RiskConfig(**raw["risk"]),
+        fills=FillsConfig(**raw["fills"]),
         sync=SyncConfig(**raw["sync"]),
     )

@@ -17,6 +17,19 @@ def test_default_config_loads_strategy_thresholds(monkeypatch: pytest.MonkeyPatc
     assert config.structure.back_min_gap_days == 21
 
 
+def test_default_config_loads_the_fill_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+
+    fills = load_config().fills
+
+    assert fills.label == "prior-2026-12"
+    assert (fills.alpha_tight, fills.alpha_medium, fills.alpha_wide) == (0.55, 0.65, 0.75)
+    assert (fills.tight_below, fills.wide_above) == (0.05, 0.15)
+    assert fills.package_discount == 0.8
+    assert fills.commission_per_contract == 0.65
+    assert fills.starting_equity == 100_000
+
+
 def test_misspelled_key_is_rejected(tmp_path: Path) -> None:
     text = DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")
     path = tmp_path / "strategy.toml"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sets up the daily paper-trading session on the Ubuntu VM: uv, dependencies, a swap file and
+# Sets up the daily simulated trading session on the Ubuntu VM: uv, dependencies, a swap file and
 # a systemd timer at [schedule].session_start New York time on weekdays. The session itself
 # skips market holidays and reads each day's open and close (early closes included).
 # It also removes the scan-only timer an older install may have left: the session runs the scan.
@@ -16,7 +16,7 @@ OLD_SCAN=evbot-scan
 
 cd "$REPO_DIR"
 if [[ ! -f .env ]]; then
-  echo "Missing $REPO_DIR/.env with the Alpaca keys and ALPACA_PAPER=true." >&2
+  echo "Missing $REPO_DIR/.env with the Alpaca keys." >&2
   exit 1
 fi
 chmod 600 .env

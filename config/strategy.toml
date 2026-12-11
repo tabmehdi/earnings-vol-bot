@@ -16,7 +16,7 @@ exit_minutes_after_open = 15
 scan_start = "15:25"            # New York time; the scan-only timer (Phase 4)
 session_start = "09:00"         # New York time; the trading session starts here (Phase 5)
 scan_minutes_before_close = 35
-entry_cutoff_minutes_before_close = 5   # no new order after this
+entry_cutoff_minutes_before_close = 5   # no entry after this; exits retry a bad quote until then
 recheck_count = 2               # fresh looks at the candidates before entering
 recheck_gap_seconds = 60
 
@@ -52,13 +52,13 @@ fred_requests_per_minute = 30    # FRED allows 120; a scan makes one request
 [execution]
 max_risk_per_trade_pct = 0.02  # a calendar can lose its debit: that is the risk
 max_contracts = 10
-max_spread_cost_pct = 0.35     # provisional; calibrate from the recorded scans (ADR)
+max_spread_cost_pct = 0.35     # provisional, log-only ([risk]); calibrate from the recorded scans
 max_open_positions = 5
 max_committed_pct = 0.20
 
 [risk]
-# While paper trading, the spread-cost check only logs: indicative quotes are far
-# wider than the market on mid-size names (ADR 0007). Recalibrate from paper fills.
+# On the simulated account the spread-cost check only logs: indicative quotes are far
+# wider than the market on mid-size names (ADR 0007, 0009). The fill model charges the spread.
 enforce_spread_cost = false
 min_debit = 0.50               # mid debit per spread; below it a calendar is not opened
 enforce_min_debit = true
@@ -79,7 +79,10 @@ commission_per_contract = 0.65 # per contract of each leg, at entry and at exit
 starting_equity = 100000
 # A close whose natural credit is under this share of its mid is not believed (DOCU case).
 bad_quote_ratio = 0.10
-quote_retry_seconds = 60       # a bad quote is fetched again this often
+# A quote that cannot price a fill is fetched again this often: an entry until the entry
+# cutoff, then skipped; an exit until close - 5, then (on the front's expiry day) the front
+# at intrinsic and the back at its last good quote, else left open for the next session.
+quote_retry_seconds = 60
 
 [storage]
 snapshot_dir = "data/snapshots"

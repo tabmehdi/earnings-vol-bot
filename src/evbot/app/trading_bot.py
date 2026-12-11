@@ -3,11 +3,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
-from evbot.app.paper_account import PaperAccount
+from evbot.app.paper_account import PaperAccount, leg_prices
 from evbot.app.scanner import Scanner, SpreadLock, spread_locks
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.domain.events import EarningsEvent
 from evbot.domain.market_time import NEW_YORK
+from evbot.domain.marks import LegMark, MarkPurpose
 from evbot.domain.options import OptionContract, OptionQuote
 from evbot.domain.orders import OrderIntent
 from evbot.domain.scans import ScanKind, ScanRecord
@@ -122,22 +123,23 @@ class TradingBot:
         return [p for p in self.repository.open_positions() if p.exit_at and p.exit_at <= now]
 
     def _close(self, position: Position, last_good: LastGood) -> bool:
-        """True when closed; False to try again with a later quote."""
+        """True when closed; False to try again with a later quote. A refused quote is saved
+        as an exit_rejected mark."""
         spread = position.spread
-        quotes = self._quotes(position.position_id, spread.front.contract, spread.back.contract)
-        if quotes is None:
+        try:
+            quotes = self.market_data.get_leg_quotes((spread.front.contract, spread.back.contract))
+        except PortError as error:
+            self._refused(position, None, None, f"no quotes: {error}")
             return False
-        front, back = quotes
+        front, back = quotes[spread.front.contract], quotes[spread.back.contract]
         now = self.clock.now()
         for leg, quote in ((spread.front, front), (spread.back, back)):
-            if (
-                self.quote_check.leg_problem(quote, traded_side(leg, OrderIntent.CLOSE), now)
-                is None
-            ):
+            side = traded_side(leg, OrderIntent.CLOSE)
+            if self.quote_check.leg_problem(quote, side, now) is None:
                 last_good[quote.contract] = quote
         problem = self.quote_check.problem(spread, OrderIntent.CLOSE, front, back, now)
         if problem is not None:
-            logger.warning("%s: not closed yet: %s", position.position_id, problem)
+            self._refused(position, front, back, problem)
             return False
         closed = self.account.close(position, front, back)
         assert closed.exit is not None
@@ -148,6 +150,26 @@ class TradingBot:
             closed.exit.net_price,
         )
         return True
+
+    def _refused(
+        self,
+        position: Position,
+        front: OptionQuote | None,
+        back: OptionQuote | None,
+        reason: str,
+    ) -> None:
+        logger.warning("%s: not closed yet: %s", position.position_id, reason)
+        mark = LegMark(
+            self.clock.now(),
+            MarkPurpose.EXIT_REJECTED,
+            position.spread,
+            None if front is None else leg_prices(front),
+            None if back is None else leg_prices(back),
+            self.account.spot(position.symbol),
+            reason,
+            position_id=position.position_id,
+        )
+        self.repository.save_marks((mark,))
 
     def _close_at_the_cutoff(
         self, positions: list[Position], last_good: LastGood, today: date

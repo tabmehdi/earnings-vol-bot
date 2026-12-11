@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from evbot.domain.events import ReportTiming
+from evbot.domain.marks import MarkPurpose
 from evbot.domain.options import OptionRight
 from evbot.domain.orders import OrderIntent, OrderStatus, SpreadLeg
 from evbot.domain.scans import ScanKind
@@ -26,6 +27,7 @@ CODE_ENUMS: dict[str, type[Enum]] = {
     "order_intent": OrderIntent,
     "spread_leg": SpreadLeg,
     "option_right": OptionRight,
+    "mark_purpose": MarkPurpose,
 }
 
 
@@ -140,5 +142,10 @@ def insert_one_row_per_table(connection: object) -> None:
         "insert into sessions (started_at, trade_date, finished_at, status, equity, scans, "
         "candidates, orders_sent, fills, errors) values ('2026-11-19 09:00-05', '2026-11-19', "
         "'2026-11-19 16:00-05', 'finished', 100000.00, 3, 1, 6, 1, 0)"
+    )
+    execute(
+        "insert into leg_marks (taken_at, purpose, trade_date, symbol, front_expiry, back_expiry, "
+        "strike, option_right) values ('2026-11-20 09:46-05', 'exit_mark', '2026-11-20', 'AAPL', "
+        "'2026-11-20', '2026-12-18', 100, 'call')"
     )
     execute("insert into synced_files (name, sha256) values ('trades/sessions.jsonl', 'ab12')")

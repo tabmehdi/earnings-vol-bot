@@ -9,6 +9,7 @@ from typing import Any
 from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.market_time import NEW_YORK
+from evbot.domain.marks import LegMark, MarkPurpose
 from evbot.domain.options import OptionContract, OptionRight
 from evbot.domain.orders import (
     MarketSnapshot,
@@ -19,6 +20,7 @@ from evbot.domain.orders import (
     SpreadLeg,
 )
 from evbot.domain.records import (
+    DayMarks,
     DayPrints,
     EarningsList,
     OrderLog,
@@ -116,6 +118,19 @@ class JsonlTradeRepository:
         ]
         self._replace_lines(path, [*kept, *rows])
 
+    def save_marks(self, marks: Sequence[LegMark]) -> None:
+        by_day: dict[date, list[LegMark]] = {}
+        for mark in marks:
+            by_day.setdefault(mark.taken_at.astimezone(NEW_YORK).date(), []).append(mark)
+        for day, day_marks in by_day.items():
+            path = self._trades / "marks" / f"date={day.isoformat()}.jsonl"
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("a", encoding="utf-8") as log:
+                    log.writelines(json.dumps(_mark_fields(mark)) + "\n" for mark in day_marks)
+            except OSError as error:
+                raise RepositoryError(f"cannot write {path}: {error!r}") from error
+
     def save_session(self, record: SessionRecord) -> None:
         row = {
             "date": record.day.isoformat(),
@@ -212,6 +227,8 @@ class JsonlTradeRepository:
             yield self._parsed(path, lambda _, text: _position(json.loads(text)))
         for path in _dated(self._root / "calendar_prints", "date=", since):
             yield self._parsed(path, _day_prints)
+        for path in _dated(self._trades / "marks", "date=", since):
+            yield self._parsed(path, _day_marks)
         sessions = self._trades / "sessions.jsonl"
         if sessions.exists():
             yield self._parsed(sessions, lambda _, text: _session_log(text, since))
@@ -403,6 +420,38 @@ def _day_prints(path: Path, text: str) -> DayPrints:
             )
         )
     return DayPrints(_file_day(path), tuple(prints))
+
+
+def _mark_fields(mark: LegMark) -> dict[str, Any]:
+    return {
+        "taken_at": mark.taken_at.isoformat(),
+        "purpose": mark.purpose.value,
+        "spread": JsonlTradeRepository._spread_fields(mark.spread),
+        "front": _leg_fields(mark.front),
+        "back": _leg_fields(mark.back),
+        "spot": mark.spot,
+        "reason": mark.reason,
+        "signal_id": mark.signal_id,
+        "position_id": mark.position_id,
+    }
+
+
+def _day_marks(path: Path, text: str) -> DayMarks:
+    marks = tuple(
+        LegMark(
+            datetime.fromisoformat(row["taken_at"]),
+            MarkPurpose(row["purpose"]),
+            _spread(row["spread"]),
+            _leg_prices(row["front"]),
+            _leg_prices(row["back"]),
+            row["spot"],
+            row["reason"],
+            row["signal_id"],
+            row["position_id"],
+        )
+        for row in _rows(text)
+    )
+    return DayMarks(_file_day(path), marks)
 
 
 def _session_log(text: str, since: date) -> SessionLog:

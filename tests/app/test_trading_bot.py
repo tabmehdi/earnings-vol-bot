@@ -12,12 +12,14 @@ from evbot.app.session_report import count_day
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.app.trading_bot import SessionSettings, TradingBot
 from evbot.domain.events import EarningsEvent, ReportTiming
+from evbot.domain.marks import MarkPurpose
 from evbot.domain.options import OptionContract, OptionQuote, OptionRight
 from evbot.domain.orders import OrderIntent
 from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.snapshots import ChainSnapshot, DataFeeds
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position
+from evbot.ports.errors import MarketDataError
 from evbot.strategy.risk import RiskManager
 from evbot.strategy.sizing import FixedRiskSizer
 from tests.fakes.ports import (
@@ -130,6 +132,7 @@ class ScriptedQuotes:
         default_factory=lambda: FakeMarketData({"AAPL": SNAPSHOT}, {"AAPL": HISTORY})
     )
     fetched: list[datetime] = field(default_factory=list)
+    failing_until: datetime | None = None  # leg quotes fail before this time
 
     def screen(self, symbols: Any) -> dict[str, str]:
         return {}
@@ -146,6 +149,8 @@ class ScriptedQuotes:
     def get_leg_quotes(self, contracts: Any) -> Any:
         now = self.clock.now()
         self.fetched.append(now)
+        if self.failing_until is not None and now < self.failing_until:
+            raise MarketDataError("leg quotes: HTTP 503")
         current: dict[OptionContract, OptionQuote] = {}
         for moment, quotes in self.script:
             if moment <= now:
@@ -699,6 +704,40 @@ def test_a_docu_like_quote_is_fetched_again_a_minute_later(
     assert (exit_fill.filled_at, exit_fill.net_price) == (at(THU, 9, 46), 1.88)
     assert market.fetched[:2] == [at(THU, 9, 45), at(THU, 9, 46)]
     assert "not closed yet: natural 0.01 is under 10% of the mid 0.67" in caplog.text
+
+
+def rejected(h: Harness) -> list[Any]:
+    return [m for m in h.repository.marks if m.purpose is MarkPurpose.EXIT_REJECTED]
+
+
+def test_a_refused_exit_quote_is_saved_with_both_legs_the_spot_and_the_reason() -> None:
+    h, _ = exit_harness([(THU_MORNING, DOCU), (at(THU, 9, 46), GOOD)])
+
+    h.bot.run_session()
+
+    (mark,) = rejected(h)
+    assert mark.taken_at == at(THU, 9, 45)
+    assert mark.reason == "natural 0.01 is under 10% of the mid 0.67"
+    assert (mark.front.bid, mark.front.ask, mark.back.bid, mark.back.ask) == (
+        1.00,
+        1.60,
+        1.61,
+        2.33,
+    )
+    assert mark.front.mid == pytest.approx(1.30) and mark.spot == 101.0
+    assert mark.position_id == "AAPL-2026-11-19-open"
+
+
+def test_a_failed_exit_quote_fetch_is_saved_with_no_legs() -> None:
+    h, market = exit_harness([(THU_MORNING, GOOD)])
+    market.failing_until = at(THU, 9, 46)
+
+    h.bot.run_session()
+
+    (mark,) = rejected(h)
+    assert (mark.front, mark.back) == (None, None)
+    assert mark.reason == "no quotes: leg quotes: HTTP 503"
+    assert closed(h).exit is not None  # closed on the next minute's quote
 
 
 def test_exit_retries_pause_for_the_scan_and_the_entries_then_resume() -> None:

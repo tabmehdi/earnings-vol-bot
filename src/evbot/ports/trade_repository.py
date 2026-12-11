@@ -4,6 +4,7 @@ from typing import Protocol
 
 from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent
+from evbot.domain.marks import LegMark
 from evbot.domain.scans import ScanRecord
 from evbot.domain.sessions import SessionRecord
 from evbot.domain.trades import Position
@@ -25,6 +26,10 @@ class TradeRepository(Protocol):
     ) -> None:
         """The calendar prints an audit of symbols on day found: replaces those symbols'
         prints of that day (even with none), keeps the other symbols'."""
+        ...
+
+    def save_marks(self, marks: Sequence[LegMark]) -> None:
+        """Appends each mark to the log of its New York day."""
         ...
 
     def save_session(self, record: SessionRecord) -> None:

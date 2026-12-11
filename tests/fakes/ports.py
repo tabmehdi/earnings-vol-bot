@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent
+from evbot.domain.marks import LegMark
 from evbot.domain.options import OptionContract, OptionQuote
 from evbot.domain.prices import PriceHistory
 from evbot.domain.scans import ScanRecord
@@ -161,6 +162,10 @@ class InMemoryTradeRepository:
     earnings: list[tuple[date, tuple[EarningsEvent, ...]]] = field(default_factory=list)
     calendar_prints: list[tuple[date, tuple[CalendarPrint, ...]]] = field(default_factory=list)
     sessions: list[SessionRecord] = field(default_factory=list)
+    marks: list[LegMark] = field(default_factory=list)
+
+    def save_marks(self, marks: Sequence[LegMark]) -> None:
+        self.marks.extend(marks)
 
     def save_earnings(self, seen_on: date, events: Sequence[EarningsEvent]) -> None:
         self.earnings.append((seen_on, tuple(events)))

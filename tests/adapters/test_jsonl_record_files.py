@@ -10,10 +10,12 @@ import pytest
 from evbot.adapters.jsonl_trade_repository import JsonlTradeRepository
 from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent, ReportTiming
+from evbot.domain.marks import LegMark, MarkPurpose
 from evbot.domain.orders import OrderIntent, OrderStatus, OrderTicket
-from evbot.domain.records import DayPrints, EarningsList, OrderLog, SessionLog
+from evbot.domain.records import DayMarks, DayPrints, EarningsList, OrderLog, SessionLog
 from evbot.domain.scans import ScanKind
 from evbot.domain.sessions import SessionRecord
+from evbot.domain.signals import LegPrices
 from evbot.ports.errors import RepositoryError
 from tests.adapters.test_jsonl_trade_repository import record, without_thresholds
 from tests.adapters.test_jsonl_trades import POSITION, SPREAD, split
@@ -154,3 +156,31 @@ def test_an_unreadable_file_names_itself(tmp_path: Path) -> None:
 
     with pytest.raises(RepositoryError, match=r"trades/orders/date=2026-11-19\.jsonl"):
         list(repository(tmp_path).record_files(SINCE))
+
+
+def test_marks_are_logged_by_new_york_day_and_come_after_the_prints(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    late = datetime(2026, 11, 20, 0, 30, tzinfo=UTC)  # 19:30 on the 19th in New York
+    exit_mark = LegMark(
+        datetime(2026, 11, 20, 14, 46, tzinfo=UTC),
+        MarkPurpose.EXIT_MARK,
+        SPREAD,
+        LegPrices(1.00, 1.10, 1.05, None, None),
+        None,
+        signal_id="sig-1",
+    )
+    refused = LegMark(late, MarkPurpose.EXIT_REJECTED, SPREAD, None, None, 101.0, "no quotes")
+
+    repo.save_marks((refused, exit_mark))
+    repo.save_calendar_prints(DAY, ("AAPL",), (PRINT,))
+
+    files = list(repo.record_files(SINCE))
+    assert [file.name for file in files] == [
+        "signals/calendar_prints/date=2026-11-19.jsonl",
+        "trades/marks/date=2026-11-19.jsonl",
+        "trades/marks/date=2026-11-20.jsonl",
+    ]
+    assert [file.content for file in files[1:]] == [
+        DayMarks(date(2026, 11, 19), (refused,)),
+        DayMarks(date(2026, 11, 20), (exit_mark,)),
+    ]

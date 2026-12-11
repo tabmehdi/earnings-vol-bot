@@ -3,6 +3,7 @@ from datetime import date
 
 from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent
+from evbot.domain.marks import LegMark
 from evbot.domain.orders import OrderTicket
 from evbot.domain.scans import ScanRecord
 from evbot.domain.sessions import SessionRecord
@@ -34,11 +35,19 @@ class DayPrints:
 
 
 @dataclass(frozen=True, slots=True)
+class DayMarks:
+    """Every leg mark taken on day (New York), in saving order."""
+
+    day: date
+    marks: tuple[LegMark, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class SessionLog:
     records: tuple[SessionRecord, ...]
 
 
-RecordContent = EarningsList | ScanRecord | OrderLog | Position | DayPrints | SessionLog
+RecordContent = EarningsList | ScanRecord | OrderLog | Position | DayPrints | DayMarks | SessionLog
 
 
 @dataclass(frozen=True, slots=True)

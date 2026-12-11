@@ -86,7 +86,7 @@ class PaperAccount:
             round(back_price - front_price, 2),
             quantity,
             self.clock.now(),
-            back=_prices(back),
+            back=leg_prices(back),
             spot=spot,
             front_fill_price=front_price,
             back_fill_price=back_price,
@@ -108,16 +108,16 @@ class PaperAccount:
             price.net,
             quantity,
             self.clock.now(),
-            front=_prices(front),
-            back=_prices(back),
-            spot=self._spot(spread.underlying),
+            front=leg_prices(front),
+            back=leg_prices(back),
+            spot=self.spot(spread.underlying),
             front_fill_price=price.front,
             back_fill_price=price.back,
             commission=self.model.commission(quantity),
         )
 
-    def _spot(self, symbol: str) -> float | None:
-        """For the records only: a fill never waits for it."""
+    def spot(self, symbol: str) -> float | None:
+        """For the records only: a fill never waits for it; None when it cannot be read."""
         try:
             spot, _ = self.market_data.get_spot(symbol)
         except PortError as error:
@@ -126,5 +126,5 @@ class PaperAccount:
         return spot
 
 
-def _prices(quote: OptionQuote) -> LegPrices:
+def leg_prices(quote: OptionQuote) -> LegPrices:
     return LegPrices(quote.bid, quote.ask, quote.mid, quote.iv, quote.quoted_at)

@@ -16,6 +16,7 @@ from evbot.domain.events import EarningsEvent
 from evbot.domain.market_time import NEW_YORK
 from evbot.domain.orders import OrderTicket
 from evbot.domain.records import (
+    DayMarks,
     DayPrints,
     EarningsList,
     OrderLog,
@@ -122,6 +123,12 @@ PRINT_INSERT = _upsert(
     "calendar_prints", "trade_date, symbol, front_expiry, back_expiry, strike, traded_at, ordinal",
     f"trade_date symbol {SPREAD} traded_at ordinal size front_price back_price",
 )  # fmt: skip
+MARK_INSERT = _upsert(
+    "leg_marks", "taken_at, purpose, symbol, front_expiry, back_expiry, strike, option_right",
+    f"taken_at purpose::mark_purpose trade_date symbol {SPREAD} front_bid front_ask "
+    "front_quoted_at back_bid back_ask back_quoted_at spot reason signal_id::uuid position_id",
+    update=False,
+)  # fmt: skip
 SESSION_UPSERT = _upsert(
     "sessions", "started_at",
     "started_at trade_date finished_at status::session_status equity scans candidates "
@@ -190,6 +197,8 @@ class PostgresReplica:
             self._position(content)
         elif isinstance(content, DayPrints):
             self._prints(content)
+        elif isinstance(content, DayMarks):
+            self._marks(content)
         else:
             self._sessions(content)
 
@@ -271,6 +280,28 @@ class PostgresReplica:
             )
             ordinals[key] += 1
         self._many(PRINT_INSERT, rows)
+
+    def _marks(self, day_marks: DayMarks) -> None:
+        # Marks never change once taken: a file synced again only adds its new lines.
+        self._many(
+            MARK_INSERT,
+            [
+                {
+                    "taken_at": mark.taken_at,
+                    "purpose": mark.purpose.value,
+                    "trade_date": day_marks.day,
+                    "symbol": mark.spread.underlying,
+                    **_spread_columns(mark.spread),
+                    **_fields("front", mark.front, "bid ask quoted_at"),
+                    **_fields("back", mark.back, "bid ask quoted_at"),
+                    "spot": mark.spot,
+                    "reason": mark.reason or None,
+                    "signal_id": mark.signal_id or None,
+                    "position_id": mark.position_id or None,
+                }
+                for mark in day_marks.marks
+            ],
+        )
 
     def _sessions(self, log: SessionLog) -> None:
         self._many(

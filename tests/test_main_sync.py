@@ -16,6 +16,7 @@ from evbot.adapters.jsonl_trade_repository import JsonlTradeRepository
 from evbot.adapters.postgres_replica import SIGNAL_NAMESPACE, PostgresReplica
 from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent, ReportTiming
+from evbot.domain.marks import LegMark, MarkPurpose
 from evbot.domain.options import OptionContract, OptionRight
 from evbot.domain.orders import (
     MarketSnapshot,
@@ -175,6 +176,10 @@ POSITION = Position(
 )
 EXIT = Fill(2.60, 2, EXIT_AT, FRONT, BACK, "o-3", 101.0, 0.20, 2.80)
 PRINT = CalendarPrint(SPREAD, FILLED_AT, 1, 1.00, 3.10)
+REFUSED = LegMark(
+    EXIT_AT, MarkPurpose.EXIT_REJECTED, SPREAD, FRONT, None, 101.0, "no bid on the back",
+    position_id=POSITION_ID,
+)  # fmt: skip
 SESSION = SessionRecord(
     DAY, SENT_AT.replace(hour=9, minute=0), SENT_AT.replace(hour=16, minute=0), "finished",
     100_000.0, 3, 1, 6, 1, 0,
@@ -231,6 +236,7 @@ def write_records(root: Path) -> JsonlTradeRepository:
         local.save_order(state)
     local.save_position(POSITION)
     local.save_calendar_prints(DAY, ("AAPL",), (PRINT, PRINT, replace(PRINT, size=2)))
+    local.save_marks((REFUSED, replace(REFUSED, taken_at=EXIT_AT + timedelta(minutes=1))))
     local.save_session(SESSION)
 
     old_scan = root / "signals" / "date=2026-11-18" / "preview_152500.jsonl"
@@ -269,7 +275,7 @@ def rows(connection: Any, query: str, *params: object) -> list[tuple[Any, ...]]:
 
 TABLES = (
     "earnings_events", "earnings_seen", "scans", "signals", "orders", "order_states",
-    "positions", "calendar_prints", "sessions",
+    "positions", "calendar_prints", "leg_marks", "sessions",
 )  # fmt: skip
 
 
@@ -299,9 +305,10 @@ def test_a_full_backfill_lands_every_record(connection: Any, tmp_path: Path) -> 
         "order_states": 7,
         "positions": 2,
         "calendar_prints": 3,
+        "leg_marks": 2,
         "sessions": 1,
     }
-    assert len(rows(connection, "select * from synced_files")) == 11
+    assert len(rows(connection, "select * from synced_files")) == 12
     # The latest list's timing wins over the earlier list's.
     assert rows(connection, "select timing::text from earnings_events where symbol = 'AAPL'") == [
         ("bmo",)
@@ -484,7 +491,7 @@ def test_a_second_run_writes_nothing_and_a_forced_rerun_changes_nothing(
     caplog.set_level(logging.INFO)
 
     assert main_sync.sync(local, replica, SINCE) == 0
-    assert caplog.records[-1].getMessage() == "synced 0 files, 11 unchanged"
+    assert caplog.records[-1].getMessage() == "synced 0 files, 12 unchanged"
 
     connection.execute("delete from synced_files")  # every file is upserted again
     assert main_sync.sync(local, replica, SINCE) == 0

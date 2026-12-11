@@ -49,6 +49,10 @@ def test_a_position_with_its_front_bought_back_is_closing() -> None:
     assert position_status(POSITION.close_front(FRONT_BOUGHT)) == "closing"
 
 
+def test_a_position_closed_by_hand_is_closed() -> None:
+    assert position_status(POSITION.close_by_hand(CLOSED)) == "closed"
+
+
 def test_a_position_with_no_exit_is_open() -> None:
     assert position_status(POSITION) == "open"
 

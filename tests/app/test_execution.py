@@ -28,6 +28,7 @@ DRIFT = 0.05  # warn when the mid moves more than 5% from attempt 0's
 LOOKUPS, LOOKUP_GAP = 5, 2.5  # after a failed call: five lookups over about 10 s
 EXIT_QUOTES = ExitQuoteCheck(bad_quote_ratio=0.10, quote_jump=0.30)
 BAD_QUOTE_WAIT = 5.0  # seconds before a close re-quotes after a bad quote
+MAX_CLOSE_DEBIT = 0.50  # the most a debit close (legging out) may cost per spread
 # Front 1.00/1.20, back 3.00/3.40: open walk 2.10 2.13 2.17 2.21 2.25; close walk
 # 2.10 2.03 1.95 1.88 1.80; natural credit 1.80.
 QUOTES = {
@@ -63,6 +64,7 @@ def service(
             snapshots_for(clock),
             EXIT_QUOTES,
             BAD_QUOTE_WAIT,
+            MAX_CLOSE_DEBIT,
         ),
         broker,
         repository,
@@ -187,14 +189,10 @@ OPENED = Position(SPREAD, Fill(2.10, 3, START), position_id=CID, exit_at=EXIT_AT
 
 
 def close_trade(
-    execution: ExecutionService, at_natural: bool = False, check_quotes: bool = True
+    execution: ExecutionService, at_natural: bool = False
 ) -> tuple[Position | None, Position | None]:
     return execution.close(
-        OPENED,
-        f"{CID}-close-1",
-        deadline=START + timedelta(minutes=10),
-        at_natural=at_natural,
-        check_quotes=check_quotes,
+        OPENED, f"{CID}-close-1", deadline=START + timedelta(minutes=10), at_natural=at_natural
     )
 
 
@@ -433,6 +431,7 @@ def sequenced(
             snapshots_for(clock),
             EXIT_QUOTES,
             BAD_QUOTE_WAIT,
+            MAX_CLOSE_DEBIT,
         ),
         broker,
         repository,
@@ -551,12 +550,73 @@ def test_a_natural_exit_waits_for_a_good_quote() -> None:
     assert sent_limits(broker) == [0.40]
 
 
-def test_without_the_quote_check_the_natural_goes_out_on_a_bad_quote() -> None:
-    execution, broker, _ = sequenced(QuoteSequence([DEC04_DOCU_LIKE_BAD]), fill_on_check=None)
+# A calendar with no value left: both legs deep in the money (Dec 9 CHWY-like, synthetic).
+# Front 6.00/6.30 (mid 6.15), back 6.00/6.20 (mid 6.10): calendar mid -0.05; buying the front
+# at its ask and selling the back at its bid closes it for 6.00 - 6.30 = -0.30, a debit.
+DEC09_CHWY_LIKE = legs((6.00, 6.30), (6.00, 6.20))
+# Back 5.90/6.20 (mid 6.05): calendar mid -0.10, natural 5.90 - 6.30 = -0.40.
+DEC09_CHWY_LIKE_LOWER_BACK = legs((6.00, 6.30), (5.90, 6.20))
+# Front 6.00/7.00 (mid 6.50): mid -0.40, and closing costs 7.00 - 6.00 = 1.00, above the cap.
+DEC09_CHWY_LIKE_TOO_DEAR = legs((6.00, 7.00), (6.00, 6.20))
 
-    close_trade(execution, at_natural=True, check_quotes=False)
 
-    assert sent_limits(broker) == [0.01]
+def test_dec09_chwy_like_calendar_with_no_value_left_legs_out_at_the_natural_debit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    execution, broker, repository = sequenced(QuoteSequence([DEC09_CHWY_LIKE]))
+    holding_the_calendar(broker)
+
+    with caplog.at_level(logging.WARNING):
+        closed, remaining = close_trade(execution)
+
+    assert legs_sent(broker) == [SpreadLeg.FRONT, SpreadLeg.BACK]  # no calendar order at all
+    assert [t.limit_price for t in broker.submitted] == [6.30, 6.00]
+    assert remaining is None
+    assert closed is not None and closed.exit is not None and closed.front_closed is not None
+    assert closed.front_closed.net_price == 6.30
+    assert closed.exit.net_price == pytest.approx(-0.30)
+    assert repository.open_positions() == ()
+    assert broker.held_contracts() == {}
+    assert "exit_debit_close" in caplog.text
+
+
+def test_a_lower_back_bid_closes_for_its_own_natural_debit() -> None:
+    execution, broker, _ = sequenced(QuoteSequence([DEC09_CHWY_LIKE_LOWER_BACK]))
+
+    closed, _ = close_trade(execution)
+
+    assert [t.limit_price for t in broker.submitted] == [6.30, 5.90]
+    assert closed is not None and closed.exit is not None
+    assert closed.exit.net_price == pytest.approx(-0.40)
+
+
+def test_a_debit_close_above_the_cap_sends_nothing_and_needs_a_hand(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    execution, broker, _ = sequenced(QuoteSequence([DEC09_CHWY_LIKE_TOO_DEAR]))
+
+    closed, remaining = close_trade(execution)
+
+    assert broker.submitted == []
+    assert (closed, remaining) == (None, OPENED)
+    (error,) = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert "check by hand" in error.getMessage() and "1.00" in error.getMessage()
+
+
+def test_value_gone_during_a_walk_cancels_the_live_order_and_legs_out() -> None:
+    execution, broker, _ = sequenced(
+        # The calendar only fills at 0.10 or less, so its 0.67 order works until cancelled.
+        QuoteSequence([DEC04_DOCU_LIKE_GOOD, DEC09_CHWY_LIKE]),
+        fill_at_or_above=0.10,
+    )
+
+    closed, _ = close_trade(execution)
+
+    assert legs_sent(broker) == [None, SpreadLeg.FRONT, SpreadLeg.BACK]
+    assert broker.cancelled  # the 0.67 calendar order, before the legs go out
+    assert broker.replaced == []
+    assert closed is not None and closed.exit is not None
+    assert closed.exit.net_price == pytest.approx(-0.30)
 
 
 def test_a_failed_quote_fetch_on_an_exit_holds_instead_of_using_up_a_step() -> None:
@@ -605,6 +665,7 @@ def test_a_restart_after_a_crash_mid_walk_resumes_the_live_order() -> None:
             snapshots_for(clock),
             EXIT_QUOTES,
             BAD_QUOTE_WAIT,
+            MAX_CLOSE_DEBIT,
         ).open(SPREAD, 3, CID, START + timedelta(minutes=10), EXIT_AT)
     restarted = ExecutionService(
         broker,
@@ -618,6 +679,7 @@ def test_a_restart_after_a_crash_mid_walk_resumes_the_live_order() -> None:
         snapshots_for(clock),
         EXIT_QUOTES,
         BAD_QUOTE_WAIT,
+        MAX_CLOSE_DEBIT,
     )
 
     restarted.open(SPREAD, 3, CID, START + timedelta(minutes=10), EXIT_AT)
@@ -981,6 +1043,7 @@ def with_snapshots(
         snapshots,
         EXIT_QUOTES,
         BAD_QUOTE_WAIT,
+        MAX_CLOSE_DEBIT,
     )
     return execution, broker, repository, clock
 

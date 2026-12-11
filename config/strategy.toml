@@ -19,15 +19,13 @@ scan_minutes_before_close = 35
 entry_cutoff_minutes_before_close = 5   # no new order after this
 recheck_count = 2               # fresh looks at the candidates before entering
 recheck_gap_seconds = 60
-exit_deadline_time = "15:00"    # New York, on the front leg's expiry day
-exit_deadline_minutes_before_close = 60   # earlier on an early-close day
 # A failed exit walk is followed at once by the next. From this walk, or exit_natural_at
-# (whichever comes first), an exit prices at the natural of a good quote; from
-# exit_hard_stop, at the natural whatever the quote (logged: check by hand).
+# (whichever comes first), an exit prices at the natural of a good quote. At exit_hard_stop
+# the exits stop: what is still open is logged (check by hand) and tried again next session.
 max_exit_walks = 3
 exit_natural_at = "10:00"       # New York
 exit_hard_stop = "11:00"        # New York
-hard_stop_gap_seconds = 60      # hard-stop walks start at least this far apart
+max_exit_walks_per_session = 20 # a safety net: a position's exits stop for the day after this
 
 [pricing]
 risk_free_rate = 0.045          # fallback when FRED is unavailable or FRED_API_KEY is unset
@@ -80,6 +78,9 @@ order_lookup_gap_seconds = 2.5 # this far apart (about 10 s in all)
 bad_quote_ratio = 0.10
 quote_jump = 0.30
 bad_quote_wait_seconds = 5
+# A calendar with no value left (mid <= 0.01: both legs deep in the money) is closed as a
+# debit by legging out at the natural; above this cost per spread nothing is sent (check by hand).
+max_close_debit = 0.50
 
 [risk]
 # While paper trading, the spread-cost check only logs: indicative quotes are far

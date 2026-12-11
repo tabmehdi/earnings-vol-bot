@@ -160,11 +160,15 @@ def test_no_ask_on_the_leg_bought_is_bad() -> None:
     assert problem is not None and "ask" in problem
 
 
-def test_a_mid_at_or_below_zero_is_bad() -> None:
-    # A calendar's back is worth more than its front; a mid of zero or less is a broken quote.
-    front, back = quote(FRONT_DAY, 1.00, 1.20), quote(BACK_DAY, 1.00, 1.20)
+def test_a_calendar_worth_nothing_at_the_mid_is_not_a_bad_quote() -> None:
+    # Dec 9 CHWY-like: both legs deep in the money, front 6.00/6.30, back 6.00/6.20: mid =
+    # 6.10 - 6.15 = -0.05. A real market, closed as a debit by legging out, not held on.
+    front, back = quote(FRONT_DAY, 6.00, 6.30), quote(BACK_DAY, 6.00, 6.20)
 
-    assert CHECK.problem(natural=0.01, mid=0.0, previous_mid=None, sold=(back,), bought=(front,))
+    assert (
+        CHECK.problem(natural=0.01, mid=-0.05, previous_mid=None, sold=(back,), bought=(front,))
+        is None
+    )
 
 
 def test_a_mid_that_jumps_more_than_30_percent_from_the_previous_quote_is_bad() -> None:

@@ -69,6 +69,16 @@ def test_close_rejects_closing_twice() -> None:
         closed.close(Fill(2.60, 3, CLOSED))
 
 
+def test_a_position_closed_by_hand_is_closed_with_no_exit_price() -> None:
+    by_hand = open_position().close_by_hand(CLOSED)
+
+    assert not by_hand.is_open and by_hand.exit is None
+    with pytest.raises(ValueError):
+        by_hand.close(Fill(2.60, 3, CLOSED))  # nothing sends an order for it any more
+    with pytest.raises(ValueError):
+        by_hand.close_by_hand(CLOSED)
+
+
 def test_exit_cannot_precede_entry() -> None:
     with pytest.raises(ValueError):
         open_position().close(Fill(2.50, 3, datetime(2026, 11, 19, 10, 0)))

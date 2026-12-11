@@ -55,6 +55,7 @@ class Position:
     front_closed: Fill | None = None  # the front bought back on its own: long back only
     spread_cost: SpreadCostEstimate | None = None  # estimated at entry, from the quotes
     entry_signal_id: str = ""  # the re-check signal that led to the entry
+    closed_by_hand_at: datetime | None = None  # seen gone at the broker: closed outside the bot
 
     def __post_init__(self) -> None:
         if self.entry.net_price < 0:
@@ -74,12 +75,12 @@ class Position:
 
     @property
     def is_open(self) -> bool:
-        return self.exit is None
+        return self.exit is None and self.closed_by_hand_at is None
 
     @property
     def long_back_only(self) -> bool:
         """The short front is gone; only the long back is left to sell."""
-        return self.front_closed is not None and self.exit is None
+        return self.front_closed is not None and self.is_open
 
     @property
     def cost(self) -> float:
@@ -116,6 +117,12 @@ class Position:
                 front_closed=None if front is None else replace(front, quantity=rest_quantity),
             ),
         )
+
+    def close_by_hand(self, seen_at: datetime) -> "Position":
+        """Closed outside the bot: no exit fill is known, so there is no exit price."""
+        if not self.is_open:
+            raise ValueError("position is already closed")
+        return replace(self, closed_by_hand_at=seen_at)
 
     def mark_exit_failed(self) -> "Position":
         return replace(self, exit_failed=True)

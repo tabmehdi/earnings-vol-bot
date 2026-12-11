@@ -484,6 +484,25 @@ def test_a_position_closed_locally_updates_its_row(connection: Any, tmp_path: Pa
 
 @pytest.mark.postgres
 @needs_postgres
+def test_a_position_closed_by_hand_syncs_as_closed_with_no_exit_price(
+    connection: Any, tmp_path: Path
+) -> None:
+    local = write_records(tmp_path)
+    local.save_position(POSITION.close_by_hand(EXIT_AT))
+
+    assert main_sync.sync(local, PostgresReplica(connection), SINCE) == 0
+
+    row = rows(
+        connection,
+        "select status::text, exit_price, exit_filled_at, exit_order_id from positions "
+        "where position_id = %s",
+        POSITION_ID,
+    )
+    assert row == [("closed", None, EXIT_AT, None)]
+
+
+@pytest.mark.postgres
+@needs_postgres
 def test_a_position_whose_signal_predates_since_syncs_with_its_signal(
     connection: Any, tmp_path: Path
 ) -> None:

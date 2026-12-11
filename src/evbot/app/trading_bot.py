@@ -38,12 +38,10 @@ class SessionSettings:
     entry_cutoff_minutes_before_close: int
     recheck_count: int
     recheck_gap_seconds: float
-    exit_deadline_time: time  # New York, on the front leg's expiry day
-    exit_deadline_minutes_before_close: int  # earlier still on an early-close day
     max_exit_walks: int  # from this walk on, an exit prices at the natural of a good quote
     exit_natural_at: time  # New York: ...and from this time, whichever comes first
-    exit_hard_stop: time  # New York: from here, the natural whatever the quote
-    hard_stop_gap_seconds: float  # hard-stop walks start at least this far apart
+    exit_hard_stop: time  # New York: exits stop here; what is left needs a hand
+    max_exit_walks_per_session: int  # a position's exits stop for the day after this many
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,34 +101,46 @@ class TradingBot:
     def _exit_due_positions(self, until: datetime, cutoff: datetime) -> None:
         """Walk after walk until every due position is out: the next round starts when the last
         one ends, never sooner than one walk step after it started (a broker failing at once
-        must not spin), and hard-stop rounds at least hard_stop_gap_seconds apart. Walks are
-        counted per position for this session only; a restart counts again from one."""
+        must not spin). A position gets at most max_exit_walks_per_session walks. At the hard
+        stop the loop ends: the walk working then was cancelled at its deadline, and whatever
+        is still open stays open, due again next session. Walks are counted per position for
+        this session only; a restart counts again from one."""
+        s = self.settings
+        hard_stop = self._today_at(s.exit_hard_stop)
         walks: dict[str, int] = {}
-        hard_warned: set[str] = set()  # positions whose hard-stop start was logged
-        hard_stop = self._today_at(self.settings.exit_hard_stop)
+        capped: set[str] = set()
         while True:
-            due = self._due_positions()
+            due = []
+            for position in self._due_positions():
+                position_id = position.position_id
+                if walks.get(position_id, 0) < s.max_exit_walks_per_session:
+                    due.append(position)
+                elif position_id not in capped:
+                    capped.add(position_id)
+                    logger.error(
+                        "%s: still open after %d exit walks this session; no more exits "
+                        "today, check by hand",
+                        position_id,
+                        s.max_exit_walks_per_session,
+                    )
             if not due:
                 return
             round_started = self.clock.now()
             for position in due:
+                if self.clock.now() >= hard_stop:
+                    break
                 position_id = position.position_id
                 walks[position_id] = walks.get(position_id, 0) + 1
-                if self._exit(position, cutoff, walks[position_id], position_id not in hard_warned):
-                    hard_warned.add(position_id)
-            remaining = self._due_positions()
-            if not remaining:
+                self._exit(position, cutoff, walks[position_id])
+            if self.clock.now() >= hard_stop:
+                for position in self._due_positions():
+                    logger.error(
+                        "%s: still open at the hard stop %s; exits stop for today, check by hand",
+                        position.position_id,
+                        s.exit_hard_stop.strftime("%H:%M"),
+                    )
                 return
-            now = self.clock.now()
-            gap = (
-                self.settings.hard_stop_gap_seconds
-                if round_started >= hard_stop
-                else self.execution.pricing.step_seconds
-            )
-            wake = round_started + timedelta(seconds=gap)
-            upcoming = [d for d in map(self._exit_deadline, remaining) if d > now]
-            if upcoming:
-                wake = min(wake, min(upcoming))
+            wake = round_started + timedelta(seconds=self.execution.pricing.step_seconds)
             if wake >= until:
                 return  # the next session tries again
             self._wait_until(wake)
@@ -143,12 +153,11 @@ class TradingBot:
             if not p.exit_failed and p.exit_at is not None and p.exit_at <= now
         ]
 
-    def _exit(self, position: Position, cutoff: datetime, walk: int, warn_hard: bool) -> bool:
-        """One exit walk, the walk-th for this position today. It steps from the mid, prices at
-        the natural of a good quote from max_exit_walks or exit_natural_at, and at the natural
-        of any quote from the hard stop or the expiry-day deadline. cutoff is close - 5 today:
-        no exit order is sent, or walked, after it. warn_hard logs the hard stop's start (once
-        per position); returns True for a hard-stop walk."""
+    def _exit(self, position: Position, cutoff: datetime, walk: int) -> None:
+        """One exit walk, the walk-th for this position today. It steps from the mid, and
+        prices at the natural of a good quote from max_exit_walks or exit_natural_at. It never
+        runs past the hard stop, nor past cutoff (close - 5 today): no exit order is sent, or
+        walked, after it."""
         now = self.clock.now()
         if now >= cutoff:
             logger.warning(
@@ -156,32 +165,20 @@ class TradingBot:
                 position.position_id,
                 cutoff,
             )
-            return False
+            return
         s = self.settings
-        deadline = self._exit_deadline(position)
         natural_at, hard_stop = self._today_at(s.exit_natural_at), self._today_at(s.exit_hard_stop)
-        final = now >= deadline
-        hard = final or now >= hard_stop
-        at_natural = hard or walk >= s.max_exit_walks or now >= natural_at
+        at_natural = walk >= s.max_exit_walks or now >= natural_at
         length = FINAL_WALK if at_natural else EXIT_WALK
         # A walk never runs past the next change of pricing mode, so the hard stop is on time.
-        boundaries = [moment for moment in (natural_at, hard_stop, deadline) if moment > now]
+        boundaries = [moment for moment in (natural_at, hard_stop) if moment > now]
         walk_deadline = min(now + length, cutoff, *boundaries)
-        if hard and not final and warn_hard:
-            logger.warning(
-                "%s: past the hard stop %s; closing at the natural whatever the quote, "
-                "check by hand",
-                position.position_id,
-                s.exit_hard_stop.strftime("%H:%M"),
-            )
         client_order_id = f"{position.position_id}-close-{now:%Y%m%dT%H%M%S}"
         try:
-            closed, remaining = self.execution.close(
-                position, client_order_id, walk_deadline, at_natural, check_quotes=not hard
-            )
+            closed, _ = self.execution.close(position, client_order_id, walk_deadline, at_natural)
         except PortError as error:
             logger.error("%s: exit attempt failed: %s", position.position_id, error)
-            closed, remaining = None, position
+            return
         if closed is not None and closed.exit is not None:
             logger.info(
                 "%s: closed %d at %.2f",
@@ -189,40 +186,10 @@ class TradingBot:
                 closed.entry.quantity,
                 closed.exit.net_price,
             )
-        elif hard and not final:
-            logger.warning(
-                "%s: still open after a hard-stop walk at the natural; check by hand",
-                position.position_id,
-            )
-        # Only after the last attempt at natural. The part left may be long back only now,
-        # with a later deadline of its own.
-        if remaining is not None and final and now >= self._exit_deadline(remaining):
-            self.repository.save_position(remaining.mark_exit_failed())
-            logger.error(
-                "%s: exit_failed: %d still open after the last attempt at natural (%s)",
-                remaining.position_id,
-                remaining.entry.quantity,
-                deadline,
-            )
-        return hard and not final
 
     def _today_at(self, moment: time) -> datetime:
         today = self.clock.now().astimezone(NEW_YORK).date()
         return datetime.combine(today, moment, NEW_YORK)
-
-    def _exit_deadline(self, position: Position) -> datetime:
-        """The last attempt is due on the short front's expiry day (assignment risk). With the
-        front bought back, only the back is left, and its own expiry sets the deadline."""
-        legs = position.spread
-        expiry = (legs.back if position.long_back_only else legs.front).contract.expiry
-        try:
-            closes = self.calendar.close_time(expiry)
-        except TradingCalendarError:
-            closes = datetime.combine(expiry, time(16), NEW_YORK)
-        latest = closes - timedelta(minutes=self.settings.exit_deadline_minutes_before_close)
-        return min(datetime.combine(expiry, self.settings.exit_deadline_time, NEW_YORK), latest)
-
-    # Scan and entries
 
     def _todays_scan(self, today: date) -> ScanRecord:
         done = [s for s in self.repository.scans_on(today) if s.kind is ScanKind.SCHEDULED]
@@ -421,15 +388,10 @@ class TradingBot:
     # Reconciliation
 
     def _reconcile(self, today: date) -> None:
-        """Settle every order an earlier session left unfinished, then compare holdings."""
+        """Settle every order an earlier session left unfinished (that adopts the fills of our
+        own orders), close what the broker no longer holds at all, then compare holdings."""
         self._settle_unfinished_orders(today)
-
-        positions = self.repository.open_positions()
-        expected: defaultdict[OptionContract, int] = defaultdict(int)
-        for position in positions:
-            if not position.long_back_only:
-                expected[position.spread.front.contract] -= position.entry.quantity
-            expected[position.spread.back.contract] += position.entry.quantity
+        for position in self.repository.open_positions():
             if position.exit_failed:
                 logger.error(
                     "%s: exit_failed position still open; close it by hand", position.position_id
@@ -439,6 +401,13 @@ class TradingBot:
         except PortError as error:
             logger.error("could not read broker holdings: %s", error)
             return
+        self._close_what_the_broker_no_longer_holds(held)
+
+        expected: defaultdict[OptionContract, int] = defaultdict(int)
+        for position in self.repository.open_positions():
+            if not position.long_back_only:
+                expected[position.spread.front.contract] -= position.entry.quantity
+            expected[position.spread.back.contract] += position.entry.quantity
         for contract in sorted(set(expected) | set(held), key=str):
             if expected.get(contract, 0) != held.get(contract, 0):
                 logger.error(
@@ -447,6 +416,22 @@ class TradingBot:
                     expected.get(contract, 0),
                     held.get(contract, 0),
                 )
+
+    def _close_what_the_broker_no_longer_holds(self, held: Mapping[OptionContract, int]) -> None:
+        """An open position none of whose contracts the broker holds was closed outside the bot
+        (by hand in the broker's app, or by expiry): it is marked closed by hand, with no exit
+        price, and never sent another order."""
+        for position in self.repository.open_positions():
+            legs = position.spread.back, position.spread.front
+            contracts = [leg.contract for leg in legs[: 1 if position.long_back_only else 2]]
+            if any(held.get(contract, 0) for contract in contracts):
+                continue
+            self.repository.save_position(position.close_by_hand(self.clock.now()))
+            logger.error(
+                "%s: no longer held at the broker; marked closed by hand with no exit price "
+                "(check the fill by hand)",
+                position.position_id,
+            )
 
     def _settle_unfinished_orders(self, today: date) -> None:
         """Orders whose last saved state is not final, from every order log: one left

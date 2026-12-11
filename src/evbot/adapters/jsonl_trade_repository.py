@@ -650,6 +650,7 @@ def _position_fields(position: Position) -> dict[str, Any]:
         "front_closed": _fill_fields(position.front_closed),
         "spread_cost": _spread_cost_fields(position.spread_cost),
         "entry_signal_id": position.entry_signal_id,
+        "closed_by_hand_at": _time_text(position.closed_by_hand_at),
     }
 
 
@@ -678,4 +679,5 @@ def _position(fields: dict[str, Any]) -> Position:
         _fill(fields.get("front_closed")),  # absent in files written before legged exits
         _spread_cost(fields.get("spread_cost")),  # absent before spread-cost estimates
         fields.get("entry_signal_id", ""),  # absent before positions kept their signal
+        _time(fields.get("closed_by_hand_at")),  # absent before positions could be
     )

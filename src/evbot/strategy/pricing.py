@@ -118,8 +118,8 @@ class ExitQuoteCheck:
         for quote in bought:
             if quote.ask <= 0:
                 return f"no ask on {_named(quote)}, which the exit buys"
-        if mid <= 0:
-            return f"mid {mid:.2f} is not a credit"
+        # A mid at or below zero is not checked here: it is a calendar with no value left,
+        # closed as a debit by legging out (ExecutionService), not a quote to wait out.
         if natural < self.bad_quote_ratio * mid:
             return f"natural {natural:.2f} is under {self.bad_quote_ratio:.0%} of the mid {mid:.2f}"
         if previous_mid and abs(mid - previous_mid) > self.quote_jump * abs(previous_mid):

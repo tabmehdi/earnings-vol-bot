@@ -78,7 +78,9 @@ def test_default_config_loads_session_and_execution(monkeypatch: pytest.MonkeyPa
     assert config.schedule.session_start == "09:00"
     assert config.schedule.scan_minutes_before_close == 35
     assert config.schedule.entry_cutoff_minutes_before_close == 5
-    assert config.schedule.exit_deadline_time == "15:00"
+    assert config.schedule.exit_hard_stop == "11:00"
+    assert config.schedule.max_exit_walks_per_session == 20
+    assert config.execution.max_close_debit == 0.50
     assert config.execution.max_risk_per_trade_pct == 0.02
     assert config.execution.max_contracts == 10
     assert config.execution.max_spread_cost_pct == 0.35

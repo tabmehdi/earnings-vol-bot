@@ -63,6 +63,16 @@ def test_an_exit_failed_position_is_still_open(tmp_path: Path) -> None:
     assert found.exit_failed
 
 
+def test_a_position_closed_by_hand_round_trips_and_is_not_open(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    by_hand = POSITION.close_by_hand(CLOSED)
+
+    repo.save_position(by_hand)
+
+    assert repo.all_positions() == (by_hand,)
+    assert repo.open_positions() == ()
+
+
 def test_a_split_position_id_is_stored_under_a_safe_file_name(tmp_path: Path) -> None:
     repo = repository(tmp_path)
     closing, staying = POSITION.split(1)

@@ -22,7 +22,7 @@ from evbot.ports.clock import Clock
 from evbot.ports.errors import BrokerError, PortError
 from evbot.ports.market_data import MarketDataProvider
 from evbot.ports.trade_repository import TradeRepository
-from evbot.strategy.pricing import ExitQuoteCheck, PricingPolicy
+from evbot.strategy.pricing import MIN_PRICE, ExitQuoteCheck, PricingPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,7 @@ Quotes = Mapping[OptionContract, OptionQuote]
 class _Outcome:
     ticket: OrderTicket | None
     market: MarketSnapshot | None  # both legs and the spot when the fill was seen
+    close_debit: float | None = None  # a close that found no value left: what it costs now
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,8 +66,12 @@ class ExecutionService:
     A close checks every quote before pricing from it (ExitQuoteCheck): on a bad one it neither
     steps nor sends, keeps the live order at its limit and re-quotes after
     bad_quote_wait_seconds; a failed fetch is treated the same. The walk's schedule comes from
-    its first good quote. check_quotes=False (the hard stop, the expiry-day last attempt)
-    prices from whatever the market shows. Entries are never checked.
+    its first good quote. Entries are never checked.
+
+    A calendar whose mid is at or below the minimum price has no value left (both legs deep in
+    the money): no credit can close it. The walk stops (cancelling any live order) and the
+    calendar is closed as a debit by legging out at the natural, the same price a debit
+    calendar order would get, unless that costs more than max_close_debit a spread.
 
     A close goes out as one calendar (mleg) order. If the broker refuses it, the calendar is
     closed leg by leg: first the short front is bought back (that removes the assignment
@@ -86,6 +91,7 @@ class ExecutionService:
     snapshots: MarketSnapshots
     exit_quotes: ExitQuoteCheck
     bad_quote_wait_seconds: float
+    max_close_debit: float
 
     def open(
         self,
@@ -138,7 +144,6 @@ class ExecutionService:
         client_order_id: str,
         deadline: datetime,
         at_natural: bool,
-        check_quotes: bool = True,
     ) -> tuple[Position | None, Position | None]:
         """(the part closed, the part still open); either may be None.
 
@@ -146,7 +151,7 @@ class ExecutionService:
         returned is the calendar part, because its short front still carries the risk.
         """
         if position.long_back_only:
-            return self._sell_back(position, client_order_id, deadline, at_natural, check_quotes)
+            return self._sell_back(position, client_order_id, deadline, at_natural)
         quantity = position.entry.quantity
         outcome = self._work(
             position.spread,
@@ -156,13 +161,14 @@ class ExecutionService:
             deadline,
             at_natural,
             position_id=position.position_id,
-            check_quotes=check_quotes,
         )
         if outcome.ticket is not None and outcome.ticket.status is OrderStatus.REJECTED:
             logger.warning(
                 "%s: the calendar close was refused; closing leg by leg", client_order_id
             )
-            return self._leg_out(position, client_order_id, deadline, at_natural, check_quotes)
+            return self._leg_out(position, client_order_id, deadline, at_natural)
+        if outcome.close_debit is not None:
+            return self._debit_close(position, client_order_id, deadline, outcome.close_debit)
         filled = self._calendar_fill(outcome)
         if filled is None:
             return None, position
@@ -172,13 +178,32 @@ class ExecutionService:
 
     # Legging out
 
+    def _debit_close(
+        self, position: Position, client_order_id: str, deadline: datetime, debit: float
+    ) -> tuple[Position | None, Position | None]:
+        if debit > self.max_close_debit:
+            logger.error(
+                "%s: exit_debit_close refused: closing costs %.2f a spread, above "
+                "max_close_debit %.2f; check by hand",
+                client_order_id,
+                debit,
+                self.max_close_debit,
+            )
+            return None, position
+        logger.warning(
+            "%s: exit_debit_close: the calendar has no value left; legging out at the natural "
+            "for a %.2f debit",
+            client_order_id,
+            debit,
+        )
+        return self._leg_out(position, client_order_id, deadline, at_natural=True)
+
     def _leg_out(
         self,
         position: Position,
         client_order_id: str,
         deadline: datetime,
         at_natural: bool,
-        check_quotes: bool,
     ) -> tuple[Position | None, Position | None]:
         quantity = position.entry.quantity
         outcome = self._work(
@@ -191,7 +216,6 @@ class ExecutionService:
             SpreadLeg.FRONT,
             position_id=position.position_id,
             fill_snapshot=False,  # the back sale goes out right away
-            check_quotes=check_quotes,
         )
         bought = self._leg_fill(outcome, position.spread.front.contract)
         if bought is None:
@@ -207,9 +231,7 @@ class ExecutionService:
         logger.info(
             "%s: front bought back at %.2f; selling the back", client_order_id, bought.net_price
         )
-        closed, back_rest = self._sell_back(
-            back_only, client_order_id, deadline, at_natural, check_quotes
-        )
+        closed, back_rest = self._sell_back(back_only, client_order_id, deadline, at_natural)
         return closed, calendar_rest or back_rest
 
     def _sell_back(
@@ -218,7 +240,6 @@ class ExecutionService:
         client_order_id: str,
         deadline: datetime,
         at_natural: bool,
-        check_quotes: bool,
     ) -> tuple[Position | None, Position | None]:
         bought = position.front_closed
         assert bought is not None
@@ -232,7 +253,6 @@ class ExecutionService:
             at_natural,
             SpreadLeg.BACK,
             position_id=position.position_id,
-            check_quotes=check_quotes,
         )
         sold = self._leg_fill(outcome, position.spread.back.contract)
         if sold is None:
@@ -316,7 +336,6 @@ class ExecutionService:
         ceiling: float | None = None,
         position_id: str = "",
         fill_snapshot: bool = True,
-        check_quotes: bool = False,
     ) -> _Outcome:
         ticket = self.broker.find_order(client_order_id, spread)
         if ticket is not None:
@@ -343,7 +362,8 @@ class ExecutionService:
         attempts: list[int | None] = (
             [None] if at_natural else list(range(first_attempt, self.pricing.steps))
         )
-        checking = check_quotes and intent is OrderIntent.CLOSE
+        checking = intent is OrderIntent.CLOSE
+        close_debit: float | None = None
         previous_mid: float | None = None
         held_on_bad = False  # one WARNING per walk; the holds after it log at INFO
         index = 0
@@ -368,6 +388,11 @@ class ExecutionService:
                 fetched_at = self.clock.now()
                 natural = self._price(spread, intent, leg, None, quotes)
                 mid = _mid(spread, leg, quotes)
+                if checking and leg is None and mid <= MIN_PRICE:
+                    # No value left, so no credit to ask for: the caller closes it as a debit.
+                    front, back = quotes[spread.front.contract], quotes[spread.back.contract]
+                    close_debit = round(front.ask - back.bid, 2)
+                    break
                 if checking:
                     sold, bought = _by_side(spread, intent, leg, quotes)
                     problem = self.exit_quotes.problem(natural, mid, previous_mid, sold, bought)
@@ -511,7 +536,7 @@ class ExecutionService:
             )
         if ticket is not None and ticket.filled_quantity:
             return self._filled(ticket, spread, deadline, fill_snapshot)
-        return _Outcome(ticket, None)
+        return _Outcome(ticket, None, close_debit)
 
     def _filled(
         self, ticket: OrderTicket, spread: CalendarSpread, deadline: datetime, snapshot: bool

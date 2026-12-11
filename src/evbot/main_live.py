@@ -240,6 +240,7 @@ def build_trading_bot(
         snapshots,
         ExitQuoteCheck(execution_config.bad_quote_ratio, execution_config.quote_jump),
         execution_config.bad_quote_wait_seconds,
+        execution_config.max_close_debit,
     )
     return TradingBot(
         clock,
@@ -272,12 +273,10 @@ def session_settings(config: StrategyConfig) -> SessionSettings:
         entry_cutoff_minutes_before_close=schedule.entry_cutoff_minutes_before_close,
         recheck_count=schedule.recheck_count,
         recheck_gap_seconds=schedule.recheck_gap_seconds,
-        exit_deadline_time=time.fromisoformat(schedule.exit_deadline_time),
-        exit_deadline_minutes_before_close=schedule.exit_deadline_minutes_before_close,
         max_exit_walks=schedule.max_exit_walks,
         exit_natural_at=time.fromisoformat(schedule.exit_natural_at),
         exit_hard_stop=time.fromisoformat(schedule.exit_hard_stop),
-        hard_stop_gap_seconds=schedule.hard_stop_gap_seconds,
+        max_exit_walks_per_session=schedule.max_exit_walks_per_session,
     )
 
 

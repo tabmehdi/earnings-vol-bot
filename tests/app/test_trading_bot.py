@@ -79,12 +79,10 @@ SETTINGS = SessionSettings(
     entry_cutoff_minutes_before_close=5,
     recheck_count=2,
     recheck_gap_seconds=60,
-    exit_deadline_time=time(15, 0),
-    exit_deadline_minutes_before_close=60,
     max_exit_walks=3,
     exit_natural_at=time(10, 0),
     exit_hard_stop=time(11, 0),
-    hard_stop_gap_seconds=60,
+    max_exit_walks_per_session=20,
 )
 SIZER = FixedRiskSizer(max_risk_per_trade_pct=0.02, max_contracts=10)
 RISK = RiskManager(
@@ -146,6 +144,10 @@ def harness(
     market = market or FakeMarketData({"AAPL": SNAPSHOT}, {"AAPL": HISTORY})
     repository = repository if repository is not None else InMemoryTradeRepository()
     broker = FakeBroker(clock, **broker_options)
+    for position in repository.open_positions():  # the broker holds what the records say
+        if not position.long_back_only:
+            broker.held[position.spread.front.contract] -= position.entry.quantity
+        broker.held[position.spread.back.contract] += position.entry.quantity
     scheduler = TradeScheduler(calendar, 15, 15)
     scanner = Scanner(
         clock=clock,
@@ -173,6 +175,7 @@ def harness(
         MarketSnapshots(FakeMarketData({"AAPL": SNAPSHOT}, {"AAPL": HISTORY}), clock, 6.0),
         ExitQuoteCheck(bad_quote_ratio=0.10, quote_jump=0.30),
         5.0,
+        0.50,
     )
     bot = TradingBot(
         clock,
@@ -781,22 +784,48 @@ def docu_like_market() -> FakeMarketData:
     )
 
 
-def test_at_the_hard_stop_the_natural_goes_out_whatever_the_quote(
+def test_the_exit_loop_stops_at_the_hard_stop_and_leaves_the_position_open(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    h = due_position_harness(fill_on_check=None)
+    h.bot = replace(h.bot, settings=replace(SETTINGS, max_exit_walks_per_session=999))
+
+    h.bot.run_session()
+
+    assert closes(h) and all(t.submitted_at < at(THU, 11) for t in closes(h))
+    assert all(order.is_done for order in h.broker.orders.values())  # the last one cancelled
+    (still_open,) = h.repository.open_positions()
+    assert not still_open.exit_failed  # due again next session
+    (error,) = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert "hard stop" in error.getMessage() and "check by hand" in error.getMessage()
+
+
+def test_bad_quotes_until_the_hard_stop_send_nothing_and_stop_there(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     repository = InMemoryTradeRepository()
     repository.save_position(held_position())
     h = harness(events=(), repository=repository, market=docu_like_market(), fill_on_check=None)
+    h.bot = replace(h.bot, settings=replace(SETTINGS, max_exit_walks_per_session=999))
 
     h.bot.run_session()
 
-    starts = [t.submitted_at for t in closes(h)]
-    assert starts[0] == at(THU, 11)  # nothing sent on the bad quotes before the hard stop
-    assert all(t.limit_price == 0.01 for t in closes(h))
-    assert all(b - a >= timedelta(seconds=60) for a, b in pairwise(starts))
-    assert caplog.text.count("past the hard stop") == 1  # logged on the first hard walk only
-    assert caplog.text.count("still open after a hard-stop walk") == len(starts)  # each failure
-    assert "check by hand" in caplog.text
+    assert closes(h) == []  # no natural sent "whatever the quote" after 11:00 any more
+    assert "hard stop" in caplog.text and "check by hand" in caplog.text
+
+
+def test_exits_stop_for_the_session_after_the_walk_cap(caplog: pytest.LogCaptureFixture) -> None:
+    h = due_position_harness(fill_on_check=None)
+    h.bot = replace(h.bot, settings=replace(SETTINGS, max_exit_walks_per_session=3))
+
+    h.bot.run_session()
+
+    walks = {t.client_order_id.split("-r")[0] for t in closes(h)}
+    assert len(walks) == 3
+    assert all(t.submitted_at < at(THU, 10) for t in closes(h))  # long before the hard stop
+    assert len(h.repository.open_positions()) == 1
+    (error,) = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert "3 exit walks" in error.getMessage() and "check by hand" in error.getMessage()
 
 
 @dataclass
@@ -840,28 +869,11 @@ def test_exit_attempts_on_a_broker_that_fails_at_once_are_a_walk_step_apart() ->
     assert all(b - a >= step for a, b in pairwise(down.attempts))
 
 
-def test_on_the_expiry_day_the_last_attempt_is_natural_then_exit_failed(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    h = due_position_harness(front_expiry=SAME_DAY, fill_on_check=None)
-
-    h.bot.run_session()
-
-    last = closes(h)[-1]
-    assert last.submitted_at == at(THU, 15)
-    front_quote = SNAPSHOT.chain.quote(held_position(SAME_DAY).spread.front.contract)
-    back_quote = SNAPSHOT.chain.quote(held_position(SAME_DAY).spread.back.contract)
-    assert last.limit_price == MidWalkPolicy(5, 20, 0.5).natural(
-        OrderIntent.CLOSE, front_quote, back_quote
-    )
-    (failed,) = h.repository.open_positions()
-    assert failed.exit_failed
-    assert "exit_failed" in caplog.text
-
-
 def test_an_exit_that_fills_on_a_later_walk_closes_the_position() -> None:
     # The market only takes orders from 10:10: the walk working then fills, with no 15 min wait.
     h = due_position_harness(fill_from=at(THU, 10, 10))
+    # Natural walks run about 20 s apart, so 20 walks are used up by about 9:54.
+    h.bot = replace(h.bot, settings=replace(SETTINGS, max_exit_walks_per_session=999))
 
     h.bot.run_session()
 
@@ -878,20 +890,7 @@ def test_a_refused_calendar_exit_is_closed_leg_by_leg() -> None:
     assert h.repository.open_positions() == ()
 
 
-def test_a_front_not_bought_back_by_the_last_attempt_is_exit_failed() -> None:
-    h = due_position_harness(
-        front_expiry=SAME_DAY,
-        reject_calendar_closes=True,
-        unfilled_legs=frozenset({SpreadLeg.FRONT}),
-    )
-
-    h.bot.run_session()
-
-    (failed,) = h.repository.open_positions()
-    assert failed.exit_failed and not failed.long_back_only
-
-
-def test_a_long_back_only_position_keeps_retrying_past_the_front_expiry_deadline() -> None:
+def test_a_long_back_only_position_keeps_retrying_the_back_until_the_hard_stop() -> None:
     h = due_position_harness(
         front_expiry=SAME_DAY,
         reject_calendar_closes=True,
@@ -949,6 +948,21 @@ def test_a_long_back_only_position_expects_only_its_back_leg(
     h.bot.run_session()
 
     assert "mismatch" not in caplog.text
+
+
+def test_a_position_closed_by_hand_at_the_broker_is_marked_closed_and_left_alone(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    h = due_position_harness()
+    h.broker.held.clear()  # closed by hand in the broker's own app: nothing held any more
+
+    h.bot.run_session()
+
+    assert closes(h) == []  # never tried again
+    assert h.repository.open_positions() == ()
+    (position,) = h.repository.positions.values()
+    assert position.exit is None and position.closed_by_hand_at == at(THU, 9)
+    assert "closed by hand" in caplog.text and "mismatch" not in caplog.text
 
 
 def test_holdings_that_do_not_match_positions_are_logged(caplog: pytest.LogCaptureFixture) -> None:

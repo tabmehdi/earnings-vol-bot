@@ -33,12 +33,10 @@ class ScheduleConfig:
     entry_cutoff_minutes_before_close: int
     recheck_count: int
     recheck_gap_seconds: float
-    exit_deadline_time: str
-    exit_deadline_minutes_before_close: int
     max_exit_walks: int
     exit_natural_at: str
     exit_hard_stop: str
-    hard_stop_gap_seconds: float
+    max_exit_walks_per_session: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +101,7 @@ class ExecutionConfig:
     bad_quote_ratio: float
     quote_jump: float
     bad_quote_wait_seconds: float
+    max_close_debit: float
 
 
 @dataclass(frozen=True, slots=True)

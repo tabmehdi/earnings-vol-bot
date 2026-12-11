@@ -56,6 +56,7 @@ class JsonlTradeRepository:
         self._trades = trades_root if trades_root is not None else root / "trades"
 
     def save_order(self, ticket: OrderTicket) -> None:
+        """The Alpaca-era order log's format; the session writes no orders since ADR 0009."""
         day = ticket.submitted_at.astimezone(NEW_YORK).date()
         path = self._trades / "orders" / f"date={day.isoformat()}.jsonl"
         try:
@@ -73,18 +74,6 @@ class JsonlTradeRepository:
             return _tickets(path.read_text(encoding="utf-8"))
         except (OSError, KeyError, TypeError, ValueError) as error:
             raise RepositoryError(f"cannot read orders for {day}: {error!r}") from error
-
-    def order_days(self) -> tuple[date, ...]:
-        folder = self._trades / "orders"
-        try:
-            return tuple(
-                sorted(
-                    date.fromisoformat(path.stem.removeprefix("date="))
-                    for path in folder.glob("date=*.jsonl")
-                )
-            )
-        except ValueError as error:
-            raise RepositoryError(f"unexpected order log name in {folder}: {error!r}") from error
 
     def save_earnings(self, seen_on: date, events: Sequence[EarningsEvent]) -> None:
         rows = [

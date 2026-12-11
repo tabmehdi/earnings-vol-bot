@@ -2,6 +2,7 @@
 
 import logging
 import shutil
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -36,21 +37,23 @@ def signal_with(*filters: FilterResult) -> Signal:
 
 
 def test_an_exited_position_is_closed_even_if_it_was_marked_failed() -> None:
-    closed = POSITION.mark_exit_failed().close(Fill(2.40, 3, CLOSED))
+    closed = replace(POSITION, exit_failed=True).close(Fill(2.40, 3, CLOSED))
 
     assert position_status(closed) == "closed"
 
 
 def test_a_position_still_open_after_its_last_exit_attempt_is_exit_failed() -> None:
-    assert position_status(POSITION.close_front(FRONT_BOUGHT).mark_exit_failed()) == "exit_failed"
+    back_only = replace(POSITION, front_closed=FRONT_BOUGHT)
+
+    assert position_status(replace(back_only, exit_failed=True)) == "exit_failed"
 
 
 def test_a_position_with_its_front_bought_back_is_closing() -> None:
-    assert position_status(POSITION.close_front(FRONT_BOUGHT)) == "closing"
+    assert position_status(replace(POSITION, front_closed=FRONT_BOUGHT)) == "closing"
 
 
 def test_a_position_closed_by_hand_is_closed() -> None:
-    assert position_status(POSITION.close_by_hand(CLOSED)) == "closed"
+    assert position_status(replace(POSITION, closed_by_hand_at=CLOSED)) == "closed"
 
 
 def test_a_position_with_no_exit_is_open() -> None:

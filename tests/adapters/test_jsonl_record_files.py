@@ -16,7 +16,7 @@ from evbot.domain.scans import ScanKind
 from evbot.domain.sessions import SessionRecord
 from evbot.ports.errors import RepositoryError
 from tests.adapters.test_jsonl_trade_repository import record, without_thresholds
-from tests.adapters.test_jsonl_trades import POSITION, SPREAD
+from tests.adapters.test_jsonl_trades import POSITION, SPREAD, split
 
 SINCE = date(2026, 11, 16)
 DAY = date(2026, 11, 19)
@@ -134,7 +134,7 @@ def test_a_scan_before_since_comes_when_a_position_points_to_one_of_its_signals(
 
 def test_a_split_position_keeps_its_id_in_the_content(tmp_path: Path) -> None:
     repo = repository(tmp_path)
-    closing, _ = POSITION.split(1)
+    closing, _ = split(POSITION)
     repo.save_position(closing)
 
     (file,) = repo.record_files(SINCE)

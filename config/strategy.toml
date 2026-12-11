@@ -19,15 +19,6 @@ scan_minutes_before_close = 35
 entry_cutoff_minutes_before_close = 5   # no new order after this
 recheck_count = 2               # fresh looks at the candidates before entering
 recheck_gap_seconds = 60
-# A failed exit walk is followed at once by the next. From this walk, or exit_natural_at
-# (whichever comes first), an exit prices at the natural of a good quote, one walk every
-# natural_retry_seconds. At exit_hard_stop the exits stop: what is still open is logged
-# (check by hand) and tried again next session.
-max_exit_walks = 3
-exit_natural_at = "10:00"       # New York
-exit_hard_stop = "11:00"        # New York
-natural_retry_seconds = 180     # 9:45 to 11:00 is then about 25 walks
-max_exit_walks_per_session = 30 # a safety net: a position's exits stop for the day after this
 
 [pricing]
 risk_free_rate = 0.045          # fallback when FRED is unavailable or FRED_API_KEY is unset
@@ -56,10 +47,6 @@ alpaca_requests_per_minute = 180   # the free plan allows 200
 nasdaq_requests_per_minute = 30
 fred_url = "https://api.stlouisfed.org/fred/series/observations"
 fred_series = "DGS3MO"           # 3-month Treasury constant maturity, in percent
-# Market snapshots for the records (best effort): a short timeout, no retries, and a
-# rate budget of their own, never waited for (180 + 15 stays under Alpaca's 200/min).
-snapshot_timeout_seconds = 2.0
-snapshot_requests_per_minute = 15
 fred_requests_per_minute = 30    # FRED allows 120; a scan makes one request
 
 [execution]
@@ -68,21 +55,6 @@ max_contracts = 10
 max_spread_cost_pct = 0.35     # provisional; calibrate from the recorded scans (ADR)
 max_open_positions = 5
 max_committed_pct = 0.20
-walk_steps = 5
-walk_step_seconds = 20
-entry_cap_fraction = 0.5       # entries never pay more than mid + 50% of half-width
-max_quote_drift_pct = 0.05     # log (only) when a walk's mid moves this far from attempt 0's
-order_lookup_attempts = 5      # after a failed submit or replace, look the order up
-order_lookup_gap_seconds = 2.5 # this far apart (about 10 s in all)
-# An exit never prices from a bad quote: a natural under bad_quote_ratio of the mid, a mid
-# that moved more than quote_jump from the walk's previous quote, or no bid on the leg it
-# sells / no ask on the leg it buys. It holds and re-quotes after bad_quote_wait_seconds.
-bad_quote_ratio = 0.10
-quote_jump = 0.30
-bad_quote_wait_seconds = 5
-# A calendar with no value left (mid <= 0.01: both legs deep in the money) is closed as a
-# debit by legging out at the natural; above this cost per spread nothing is sent (check by hand).
-max_close_debit = 0.50
 
 [risk]
 # While paper trading, the spread-cost check only logs: indicative quotes are far

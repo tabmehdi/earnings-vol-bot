@@ -33,6 +33,17 @@ FILL = Fill(
 POSITION = Position(SPREAD, FILL, position_id="AAPL-2026-11-20", exit_at=CLOSED)
 
 
+def split(position: Position) -> tuple[Position, Position]:
+    """One contract off a partly filled Alpaca-era exit, as those exits split a position."""
+    entry = position.entry
+    return (
+        replace(
+            position, entry=replace(entry, quantity=1), position_id=f"{position.position_id}:3-1"
+        ),
+        replace(position, entry=replace(entry, quantity=entry.quantity - 1)),
+    )
+
+
 def repository(tmp_path: Path) -> JsonlTradeRepository:
     return JsonlTradeRepository(tmp_path / "signals", tmp_path / "trades")
 
@@ -57,7 +68,7 @@ def test_saving_again_replaces_the_position(tmp_path: Path) -> None:
 def test_an_exit_failed_position_is_still_open(tmp_path: Path) -> None:
     repo = repository(tmp_path)
 
-    repo.save_position(POSITION.mark_exit_failed())
+    repo.save_position(replace(POSITION, exit_failed=True))
 
     (found,) = repo.open_positions()
     assert found.exit_failed
@@ -65,7 +76,7 @@ def test_an_exit_failed_position_is_still_open(tmp_path: Path) -> None:
 
 def test_a_position_closed_by_hand_round_trips_and_is_not_open(tmp_path: Path) -> None:
     repo = repository(tmp_path)
-    by_hand = POSITION.close_by_hand(CLOSED)
+    by_hand = replace(POSITION, closed_by_hand_at=CLOSED)
 
     repo.save_position(by_hand)
 
@@ -75,7 +86,7 @@ def test_a_position_closed_by_hand_round_trips_and_is_not_open(tmp_path: Path) -
 
 def test_a_split_position_id_is_stored_under_a_safe_file_name(tmp_path: Path) -> None:
     repo = repository(tmp_path)
-    closing, staying = POSITION.split(1)
+    closing, staying = split(POSITION)
 
     repo.save_position(closing.close(Fill(2.40, 1, CLOSED)))
     repo.save_position(staying)
@@ -118,12 +129,11 @@ FRONT_BOUGHT = Fill(1.12, 3, CLOSED, front=LegPrices(1.05, 1.15, 1.10, None, CLO
 
 def test_a_long_back_only_position_round_trips(tmp_path: Path) -> None:
     repo = repository(tmp_path)
-    back_only = POSITION.close_front(FRONT_BOUGHT)
+    back_only = replace(POSITION, front_closed=FRONT_BOUGHT)
 
     repo.save_position(back_only)
 
     assert repo.open_positions() == (back_only,)
-    assert repo.open_positions()[0].long_back_only
 
 
 def test_a_leg_order_round_trips_with_its_leg(tmp_path: Path) -> None:
@@ -240,18 +250,6 @@ def test_a_pending_order_keeps_its_position_id(tmp_path: Path) -> None:
         pending,
         replace(pending, status=OrderStatus.NOT_SENT),
     )
-
-
-def test_order_days_are_the_days_with_an_order_log(tmp_path: Path) -> None:
-    repo = repository(tmp_path)
-    ticket = OrderTicket(
-        "o-1", "c-1", SPREAD, OrderIntent.OPEN, 1, 2.0, OrderStatus.WORKING, OPENED
-    )
-    repo.save_order(ticket)
-    repo.save_order(replace(ticket, submitted_at=OPENED + timedelta(days=6)))
-
-    assert repo.order_days() == (date(2026, 11, 19), date(2026, 11, 25))
-    assert repository(tmp_path / "empty").order_days() == ()
 
 
 def test_a_fill_keeps_its_order_id_and_closed_positions_are_listed(tmp_path: Path) -> None:

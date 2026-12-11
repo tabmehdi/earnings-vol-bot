@@ -55,6 +55,7 @@ class Position:
     exit: Fill | None = None
     position_id: str = ""
     exit_at: datetime | None = None  # when the exit job should close it
+    # The next three are Alpaca-era states, kept to read those records (ADR 0009).
     exit_failed: bool = False  # still open after the last exit attempt; needs a look
     front_closed: Fill | None = None  # the front bought back on its own: long back only
     spread_cost: SpreadCostEstimate | None = None  # estimated at entry, from the quotes
@@ -83,11 +84,6 @@ class Position:
         return self.exit is None and self.closed_by_hand_at is None
 
     @property
-    def long_back_only(self) -> bool:
-        """The short front is gone; only the long back is left to sell."""
-        return self.front_closed is not None and self.is_open
-
-    @property
     def cost(self) -> float:
         """Debit paid; also the most a long calendar can lose."""
         return self.entry.net_price * self.entry.quantity * self._multiplier
@@ -96,41 +92,6 @@ class Position:
         if not self.is_open:
             raise ValueError("position is already closed")
         return replace(self, exit=fill)
-
-    def close_front(self, fill: Fill) -> "Position":
-        if not self.is_open or self.front_closed is not None:
-            raise ValueError("the front leg is already closed")
-        return replace(self, front_closed=fill)
-
-    def split(self, quantity: int) -> tuple["Position", "Position"]:
-        """For a partial exit: (the part that filled, the part still open)."""
-        if not 0 < quantity < self.entry.quantity:
-            raise ValueError(f"cannot split {quantity} from {self.entry.quantity}")
-        rest_quantity = self.entry.quantity - quantity
-        front = self.front_closed
-        return (
-            replace(
-                self,
-                entry=replace(self.entry, quantity=quantity),
-                front_closed=None if front is None else replace(front, quantity=quantity),
-                # The size before the split keeps every part's id unique: it only shrinks.
-                position_id=f"{self.position_id}:{self.entry.quantity}-{quantity}",
-            ),
-            replace(
-                self,
-                entry=replace(self.entry, quantity=rest_quantity),
-                front_closed=None if front is None else replace(front, quantity=rest_quantity),
-            ),
-        )
-
-    def close_by_hand(self, seen_at: datetime) -> "Position":
-        """Closed outside the bot: no exit fill is known, so there is no exit price."""
-        if not self.is_open:
-            raise ValueError("position is already closed")
-        return replace(self, closed_by_hand_at=seen_at)
-
-    def mark_exit_failed(self) -> "Position":
-        return replace(self, exit_failed=True)
 
     def pnl(self) -> float:
         if self.exit is None:

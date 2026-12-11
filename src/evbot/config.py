@@ -33,11 +33,6 @@ class ScheduleConfig:
     entry_cutoff_minutes_before_close: int
     recheck_count: int
     recheck_gap_seconds: float
-    max_exit_walks: int
-    exit_natural_at: str
-    exit_hard_stop: str
-    natural_retry_seconds: float
-    max_exit_walks_per_session: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,8 +67,6 @@ class MarketDataConfig:
     nasdaq_requests_per_minute: int
     fred_url: str
     fred_series: str
-    snapshot_timeout_seconds: float
-    snapshot_requests_per_minute: int
     fred_requests_per_minute: int
 
 
@@ -93,16 +86,6 @@ class ExecutionConfig:
     max_spread_cost_pct: float
     max_open_positions: int
     max_committed_pct: float
-    walk_steps: int
-    walk_step_seconds: float
-    entry_cap_fraction: float
-    max_quote_drift_pct: float
-    order_lookup_attempts: int
-    order_lookup_gap_seconds: float
-    bad_quote_ratio: float
-    quote_jump: float
-    bad_quote_wait_seconds: float
-    max_close_debit: float
 
 
 @dataclass(frozen=True, slots=True)

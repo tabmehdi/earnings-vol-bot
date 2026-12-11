@@ -32,16 +32,8 @@ class TradeRepository(Protocol):
         """Appends one session run."""
         ...
 
-    def save_order(self, ticket: OrderTicket) -> None:
-        """Appends this state of the order; every change is kept."""
-        ...
-
     def orders_on(self, day: date) -> tuple[OrderTicket, ...]:
         """Order states saved for orders submitted on day (New York), in saving order."""
-        ...
-
-    def order_days(self) -> tuple[date, ...]:
-        """Every day with saved order states, oldest first."""
         ...
 
     def save_position(self, position: Position) -> None:

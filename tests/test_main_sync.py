@@ -516,7 +516,7 @@ def test_a_position_closed_by_hand_syncs_as_closed_with_no_exit_price(
     connection: Any, tmp_path: Path
 ) -> None:
     local = write_records(tmp_path)
-    local.save_position(POSITION.close_by_hand(EXIT_AT))
+    local.save_position(replace(POSITION, closed_by_hand_at=EXIT_AT))
 
     assert main_sync.sync(local, PostgresReplica(connection), SINCE) == 0
 

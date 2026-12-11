@@ -70,13 +70,11 @@ def test_close_rejects_closing_twice() -> None:
 
 
 def test_a_position_closed_by_hand_is_closed_with_no_exit_price() -> None:
-    by_hand = open_position().close_by_hand(CLOSED)
+    by_hand = replace(open_position(), closed_by_hand_at=CLOSED)
 
     assert not by_hand.is_open and by_hand.exit is None
     with pytest.raises(ValueError):
-        by_hand.close(Fill(2.60, 3, CLOSED))  # nothing sends an order for it any more
-    with pytest.raises(ValueError):
-        by_hand.close_by_hand(CLOSED)
+        by_hand.close(Fill(2.60, 3, CLOSED))
 
 
 def test_exit_cannot_precede_entry() -> None:
@@ -103,70 +101,21 @@ def test_a_fill_keeps_both_legs_market_at_fill_time() -> None:
     assert fill.back.mid - fill.front.mid == pytest.approx(2.05)
 
 
-def test_split_keeps_the_entry_price_on_both_parts() -> None:
-    position = replace(open_position(quantity=3), position_id="p-1")
-
-    closing, staying = position.split(1)
-
-    assert (closing.entry.quantity, staying.entry.quantity) == (1, 2)
-    assert closing.entry.net_price == staying.entry.net_price == 2.00
-    assert closing.position_id == "p-1:3-1"
-    assert staying.position_id == "p-1"
-
-
-@pytest.mark.parametrize("quantity", [0, 3, 4])
-def test_split_needs_a_part_smaller_than_the_position(quantity: int) -> None:
-    with pytest.raises(ValueError):
-        open_position(quantity=3).split(quantity)
-
-
-def test_an_exit_failure_is_marked_and_still_open() -> None:
-    failed = open_position().mark_exit_failed()
-
-    assert failed.exit_failed
-    assert failed.is_open
+def test_a_position_marked_exit_failed_is_still_open() -> None:
+    assert replace(open_position(), exit_failed=True).is_open
 
 
 def test_symbol_is_the_spreads_underlying() -> None:
     assert open_position().symbol == "AAPL"
 
 
-# Closing leg by leg
-
-FRONT_BOUGHT = Fill(0.90, 3, CLOSED, front=FRONT_AT_FILL)
-
-
-def test_buying_back_the_front_leaves_a_long_back_only_position() -> None:
-    back_only = open_position().close_front(FRONT_BOUGHT)
-
-    assert back_only.long_back_only
-    assert back_only.is_open
-    assert back_only.front_closed == FRONT_BOUGHT
-
-
-def test_a_calendar_position_is_not_long_back_only() -> None:
-    assert not open_position().long_back_only
-
-
-def test_a_closed_position_is_not_long_back_only() -> None:
-    closed = open_position().close_front(FRONT_BOUGHT).close(Fill(1.50, 3, CLOSED))
-
-    assert not closed.long_back_only
-    assert not closed.is_open
-
-
-def test_the_front_can_only_be_bought_back_once() -> None:
+def test_the_front_buy_back_of_an_old_legged_exit_must_cover_the_whole_position() -> None:
     with pytest.raises(ValueError):
-        open_position().close_front(FRONT_BOUGHT).close_front(FRONT_BOUGHT)
+        replace(open_position(quantity=3), front_closed=Fill(0.90, 2, CLOSED))
 
 
-def test_the_front_buy_back_must_cover_the_whole_position() -> None:
-    with pytest.raises(ValueError):
-        open_position(quantity=3).close_front(Fill(0.90, 2, CLOSED))
-
-
-def test_a_legged_exit_can_cost_more_than_it_brings_in() -> None:
-    # Front bought back at 2.40, back sold at 2.10: net exit -0.30; (-0.30 - 2.00) * 3 * 100
+def test_a_close_can_cost_a_debit() -> None:
+    # A calendar with no value left closes for a -0.30 net: (-0.30 - 2.00) * 3 * 100
     closed = open_position().close(Fill(-0.30, 3, CLOSED))
 
     assert closed.pnl() == pytest.approx(-690.0)
@@ -175,16 +124,6 @@ def test_a_legged_exit_can_cost_more_than_it_brings_in() -> None:
 def test_an_entry_price_cannot_be_negative() -> None:
     with pytest.raises(ValueError):
         Position(SPREAD, Fill(-0.10, 3, OPENED))
-
-
-def test_split_divides_a_front_buy_back_too() -> None:
-    back_only = replace(open_position(quantity=3), position_id="p-1").close_front(FRONT_BOUGHT)
-
-    part, rest = back_only.split(1)
-
-    assert part.front_closed is not None and part.front_closed.quantity == 1
-    assert rest.front_closed is not None and rest.front_closed.quantity == 2
-    assert part.front_closed.net_price == rest.front_closed.net_price == 0.90
 
 
 # The spread cost estimated at entry, to compare with realized slippage later
@@ -201,16 +140,3 @@ def test_a_position_keeps_its_entry_spread_cost_estimate() -> None:
     position = Position(SPREAD, Fill(2.00, 3, OPENED), spread_cost=estimate)
 
     assert position.close(Fill(2.50, 3, CLOSED)).spread_cost == estimate
-
-
-def test_two_partial_exits_of_the_same_size_keep_separate_ids() -> None:
-    position = replace(open_position(quantity=3), position_id="p-1")
-
-    first, rest = position.split(1)
-    second, last = rest.split(1)
-
-    assert (first.position_id, second.position_id, last.position_id) == (
-        "p-1:3-1",
-        "p-1:2-1",
-        "p-1",
-    )

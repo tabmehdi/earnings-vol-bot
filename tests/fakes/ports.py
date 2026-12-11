@@ -164,9 +164,6 @@ class InMemoryTradeRepository:
     calendar_prints: list[tuple[date, tuple[CalendarPrint, ...]]] = field(default_factory=list)
     sessions: list[SessionRecord] = field(default_factory=list)
 
-    def save_order(self, ticket: OrderTicket) -> None:
-        self.orders.append(ticket)
-
     def orders_on(self, day: date) -> tuple[OrderTicket, ...]:
         return tuple(o for o in self.orders if o.submitted_at.astimezone(NEW_YORK).date() == day)
 
@@ -180,9 +177,6 @@ class InMemoryTradeRepository:
 
     def save_session(self, record: SessionRecord) -> None:
         self.sessions.append(record)
-
-    def order_days(self) -> tuple[date, ...]:
-        return tuple(sorted({o.submitted_at.astimezone(NEW_YORK).date() for o in self.orders}))
 
     def save_position(self, position: Position) -> None:
         self.positions[position.position_id] = position

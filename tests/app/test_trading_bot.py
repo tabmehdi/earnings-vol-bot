@@ -793,3 +793,26 @@ def test_a_filled_entry_counts_one_fill_and_no_order() -> None:
     counts = count_day(h.repository, THU)
     assert (counts.scans, counts.candidates) == (3, 1)  # scheduled + 2 re-checks; AAPL
     assert (counts.orders_sent, counts.fills) == (0, 1)
+
+
+# Started mid-day (the switch-over day)
+
+
+def test_a_session_started_at_noon_goes_straight_to_the_scan_and_the_entries() -> None:
+    # An Alpaca paper position that closed this morning does not block the session.
+    clock = AdvancingClock(at(THU, 12))
+    market = ScriptedQuotes(clock, [])
+    repository = InMemoryTradeRepository()
+    closed_this_morning = replace(held_position(), fill_source="alpaca_paper").close(
+        Fill(2.40, 1, at(THU, 9, 50))
+    )
+    repository.save_position(closed_this_morning)
+    h = harness(market=market, repository=repository, clock=clock)
+
+    h.bot.run_session()
+
+    assert h.repository.scans[0].started_at == at(THU, 15, 25)
+    assert market.fetched and min(market.fetched) >= at(THU, 15, 45)  # no exit work before
+    (position,) = h.repository.open_positions()
+    assert position.fill_source == "sim-prior-2026-12"
+    assert at(THU, 15, 45) <= position.entry.filled_at < at(THU, 15, 55)

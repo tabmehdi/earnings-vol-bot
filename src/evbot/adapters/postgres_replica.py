@@ -318,9 +318,8 @@ class PostgresReplica:
 
 
 def position_status(position: Position) -> str:
-    """ADR 0008's order: an exit fill (or closed by hand), then exit_failed, then a front bought
-    back."""
-    if position.exit is not None or position.closed_by_hand_at is not None:
+    """ADR 0008's order: an exit fill, then exit_failed, then a front bought back."""
+    if position.exit is not None:
         return "closed"
     if position.exit_failed:
         return "exit_failed"
@@ -468,8 +467,6 @@ def _position_row(position: Position) -> dict[str, object]:
         "quantity": position.entry.quantity,
         **_fill_row("entry", position.entry),
         **_fill_row("exit", position.exit),
-        # Closed by hand: when it was seen gone stands in for the fill time; no exit price.
-        **({"exit_filled_at": position.closed_by_hand_at} if position.closed_by_hand_at else {}),
         "front_closed_price": None if front is None else front.net_price,
         "front_closed_filled_at": None if front is None else front.filled_at,
         "front_closed_order_id": None if front is None else front.order_id or None,

@@ -55,12 +55,11 @@ class Position:
     exit: Fill | None = None
     position_id: str = ""
     exit_at: datetime | None = None  # when the exit job should close it
-    # The next three are Alpaca-era states, kept to read those records (ADR 0009).
+    # The next two are Alpaca-era states, kept to read those records (ADR 0009).
     exit_failed: bool = False  # still open after the last exit attempt; needs a look
     front_closed: Fill | None = None  # the front bought back on its own: long back only
     spread_cost: SpreadCostEstimate | None = None  # estimated at entry, from the quotes
     entry_signal_id: str = ""  # the re-check signal that led to the entry
-    closed_by_hand_at: datetime | None = None  # seen gone at the broker: closed outside the bot
     fill_source: str = ALPACA_PAPER  # "sim-<fill model label>" for simulated fills
 
     def __post_init__(self) -> None:
@@ -81,7 +80,7 @@ class Position:
 
     @property
     def is_open(self) -> bool:
-        return self.exit is None and self.closed_by_hand_at is None
+        return self.exit is None
 
     @property
     def cost(self) -> float:

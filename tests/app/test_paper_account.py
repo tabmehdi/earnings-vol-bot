@@ -89,6 +89,7 @@ def test_at_the_fronts_expiry_the_front_settles_at_intrinsic_and_the_back_is_sol
     assert (closed.exit.front_fill_price, closed.exit.back_fill_price) == (1.00, 3.03)
     assert closed.exit.net_price == 2.03
     assert closed.exit.front is None and closed.exit.spot == 101.0
+    assert closed.exit.commission == 1.30  # the back only: 2 contracts x 0.65
 
 
 def test_equity_counts_closed_simulated_trades_net_of_commissions() -> None:

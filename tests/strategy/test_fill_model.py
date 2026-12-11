@@ -116,6 +116,11 @@ def test_commission_is_per_contract_of_both_legs() -> None:
     assert MODEL.commission(3) == 3.90
 
 
+def test_commission_for_one_leg_alone() -> None:
+    # The back sold alone while the front settles at expiry: 3 x 0.65
+    assert MODEL.commission(3, legs=1) == 1.95
+
+
 def test_the_fill_source_carries_the_label() -> None:
     assert MODEL.fill_source == "sim-prior-2026-12"
 

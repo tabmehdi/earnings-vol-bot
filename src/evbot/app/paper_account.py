@@ -90,7 +90,7 @@ class PaperAccount:
             spot=spot,
             front_fill_price=front_price,
             back_fill_price=back_price,
-            commission=self.model.commission(quantity),
+            commission=self.model.commission(quantity, legs=1),  # the front settles, untraded
         )
         closed = position.close(fill)
         self.repository.save_position(closed)

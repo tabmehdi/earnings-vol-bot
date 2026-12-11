@@ -64,9 +64,9 @@ class FillModel:
         back_price = self.leg_price(back, traded_side(spread.back, intent), d)
         return CalendarPrice(round(back_price - front_price, 2), front_price, back_price)
 
-    def commission(self, quantity: int) -> float:
-        """Both legs, for one entry or one exit."""
-        return round(2 * quantity * self.commission_per_contract, 2)
+    def commission(self, quantity: int, legs: int = 2) -> float:
+        """For one entry or one exit: both legs, unless one settles at expiry instead."""
+        return round(legs * quantity * self.commission_per_contract, 2)
 
 
 @dataclass(frozen=True, slots=True)

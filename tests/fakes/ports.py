@@ -83,6 +83,11 @@ class FakeMarketData:
             raise MarketDataError(f"no quote for {missing[0]}")
         return {c: found[c] for c in contracts}
 
+    def get_quotes(self, contracts: Sequence[OptionContract]) -> dict[OptionContract, OptionQuote]:
+        found = {q.contract: q for s in self.chains.values() for q in s.chain.quotes}
+        found.update(self.leg_quotes)
+        return {c: found[c] for c in contracts if c in found}
+
     def screen(self, symbols: Sequence[str]) -> dict[str, ReasonCode]:
         if self.screen_fails:
             raise MarketDataError("contract screening is down")

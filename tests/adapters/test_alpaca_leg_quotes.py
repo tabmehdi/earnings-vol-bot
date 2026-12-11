@@ -52,7 +52,7 @@ def test_a_missing_quote_is_an_error() -> None:
         fake.adapter().get_leg_quotes((FRONT, BACK))
 
 
-def test_a_crossed_quote_is_an_error() -> None:
+def test_a_crossed_quote_is_no_quote() -> None:
     fake = AlpacaServer(leg_quotes={CALL: leg_quote(1.20, 1.10), BACK_CALL: leg_quote(3.0, 3.2)})
 
     with pytest.raises(MarketDataError):
@@ -64,3 +64,19 @@ def test_strikes_with_cents_use_the_occ_format() -> None:
     fake = AlpacaServer(leg_quotes={"F261120P00012500": leg_quote(0.10, 0.12)})
 
     assert fake.adapter().get_leg_quotes((contract,))[contract].ask == 0.12
+
+
+def test_many_contracts_go_in_batches_of_100_and_unquoted_ones_are_left_out() -> None:
+    contracts = [
+        OptionContract("AAPL", date(2026, 11, 20), 50.0 + i, OptionRight.CALL) for i in range(150)
+    ]
+    quoted = {f"AAPL261120C{(50 + i) * 1000:08d}": leg_quote(1.0, 1.1) for i in range(149)}
+    fake = AlpacaServer(leg_quotes=quoted)
+
+    quotes = fake.adapter().get_quotes(contracts)
+
+    assert [len(r.url.params["symbols"].split(",")) for r in fake.requests_to(QUOTES_PATH)] == [
+        100,
+        50,
+    ]
+    assert len(quotes) == 149 and contracts[-1] not in quotes

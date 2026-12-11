@@ -117,6 +117,9 @@ class ChangingMarketData:
     def get_leg_quotes(self, contracts: Any) -> Any:
         return self.inner.get_leg_quotes(contracts)
 
+    def get_quotes(self, contracts: Any) -> Any:
+        return self.inner.get_quotes(contracts)
+
     def get_spot(self, symbol: str) -> Any:
         return self.inner.get_spot(symbol)
 
@@ -133,6 +136,7 @@ class ScriptedQuotes:
     )
     fetched: list[datetime] = field(default_factory=list)
     failing_until: datetime | None = None  # leg quotes fail before this time
+    marked: list[datetime] = field(default_factory=list)  # when marks were fetched
 
     def screen(self, symbols: Any) -> dict[str, str]:
         return {}
@@ -145,6 +149,10 @@ class ScriptedQuotes:
 
     def get_spot(self, symbol: str) -> Any:
         return self.inner.get_spot(symbol)
+
+    def get_quotes(self, contracts: Any) -> Any:
+        self.marked.append(self.clock.now())
+        return self.inner.get_quotes(contracts)
 
     def get_leg_quotes(self, contracts: Any) -> Any:
         now = self.clock.now()
@@ -544,6 +552,9 @@ class RepricedMarketData:
     def get_leg_quotes(self, contracts: Any) -> Any:
         return {c: self.later.chain.quote(c) for c in contracts}
 
+    def get_quotes(self, contracts: Any) -> Any:
+        return self.get_leg_quotes(contracts)
+
     def get_spot(self, symbol: str) -> Any:
         return 101.0, None
 
@@ -855,3 +866,69 @@ def test_a_session_started_at_noon_goes_straight_to_the_scan_and_the_entries() -
     (position,) = h.repository.open_positions()
     assert position.fill_source == "sim-prior-2026-12"
     assert at(THU, 15, 45) <= position.entry.filled_at < at(THU, 15, 55)
+
+
+# Marks of every scanned spread, for Phase 9
+
+
+def marks_of(h: Harness, purpose: MarkPurpose) -> list[Any]:
+    return [m for m in h.repository.marks if m.purpose is purpose]
+
+
+def test_after_the_entries_every_scanned_spread_is_marked() -> None:
+    h = harness()
+
+    h.bot.run_session()
+
+    (scheduled, *_) = h.repository.scans
+    (signal,) = [s for s in scheduled.signals if s.spread is not None]
+    (mark,) = marks_of(h, MarkPurpose.ENTRY_MARK)
+    (position,) = entries(h)
+    assert mark.signal_id == signal.signal_id and mark.spread == signal.spread
+    assert mark.taken_at >= position.entry.filled_at  # never ahead of a fill
+    assert mark.front is not None and mark.back is not None
+
+
+def test_after_the_exits_the_previous_sessions_spreads_are_marked() -> None:
+    clock = AdvancingClock(THU_MORNING)
+    market = ScriptedQuotes(clock, [])
+    h = harness(market=market, clock=clock)
+    h.bot.run_session()  # Thursday: scan, entry
+    thursday_scan = h.repository.scans[0]
+    friday_quotes = {
+        ENTRY_FRONT: quote(ENTRY_FRONT, 1.00, 1.20),
+        ENTRY_BACK: quote(ENTRY_BACK, 3.00, 3.20),
+    }
+    market.script.append((at(FRI, 9), friday_quotes))
+    clock.moment = at(FRI, 9)
+
+    h.bot.run_session()  # Friday: the exit, then the marks
+
+    (mark,) = marks_of(h, MarkPurpose.EXIT_MARK)
+    exit_fill = h.repository.positions[ENTRY_ID].exit
+    assert exit_fill is not None and exit_fill.filled_at <= mark.taken_at < at(FRI, 9, 46)
+    assert mark.signal_id == thursday_scan.signals[0].signal_id
+
+
+def test_marks_that_cannot_be_fetched_never_stop_the_session(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class NoBatchQuotes(ChangingMarketData):
+        def get_quotes(self, contracts: Any) -> Any:
+            raise MarketDataError("leg quotes: HTTP 503")
+
+    h = harness(market=NoBatchQuotes(SNAPSHOT, SNAPSHOT))
+
+    with caplog.at_level(logging.WARNING):
+        h.bot.run_session()
+
+    assert len(entries(h)) == 1 and h.repository.marks == []
+    assert "entry_mark marks not taken: leg quotes: HTTP 503" in caplog.text
+
+
+def test_a_session_started_after_the_scan_time_takes_no_exit_marks() -> None:
+    h = harness(start=at(THU, 15, 30))
+
+    h.bot.run_session()
+
+    assert marks_of(h, MarkPurpose.EXIT_MARK) == []

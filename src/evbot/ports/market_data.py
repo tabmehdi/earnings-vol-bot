@@ -24,6 +24,13 @@ class MarketDataProvider(Protocol):
         present, or MarketDataError is raised."""
         ...
 
+    def get_quotes(
+        self, contracts: Sequence[OptionContract]
+    ) -> Mapping[OptionContract, OptionQuote]:
+        """Latest quotes for many contracts, for the records; one with no usable quote is left
+        out. Raises MarketDataError when the source fails."""
+        ...
+
     def get_spot(self, symbol: str) -> tuple[float, datetime | None]:
         """The underlying's price now and its quote time. Raises MarketDataError."""
         ...

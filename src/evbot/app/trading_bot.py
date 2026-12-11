@@ -12,7 +12,7 @@ from evbot.domain.marks import LegMark, MarkPurpose
 from evbot.domain.options import OptionContract, OptionQuote
 from evbot.domain.orders import OrderIntent
 from evbot.domain.scans import ScanKind, ScanRecord
-from evbot.domain.signals import Signal, Verdict
+from evbot.domain.signals import LegPrices, Signal, Verdict
 from evbot.domain.trades import ALPACA_PAPER, Position
 from evbot.ports.clock import Clock
 from evbot.ports.errors import PortError, TradingCalendarError
@@ -91,12 +91,20 @@ class TradingBot:
 
         last_good: LastGood = {}
         self._wait_until(opens + timedelta(minutes=s.exit_minutes_after_open))
-        self._exit_due_positions(scan_at, last_good)
+        if self.clock.now() < scan_at:
+            # One round of exits first, so the marks never delay a fill; then the retries.
+            first_round = self.clock.now()
+            left = [p for p in self._due_positions() if not self._close(p, last_good)]
+            self._mark(self._previous_scan(today), MarkPurpose.EXIT_MARK)
+            if left:
+                self._wait_until(first_round + timedelta(seconds=s.quote_retry_seconds))
+                self._exit_due_positions(scan_at, last_good)
         self._wait_until(scan_at)
         if self.clock.now() < cutoff:
             record = self._todays_scan(today)
             self._wait_until(entry_at)
             self._enter(record, cutoff)
+            self._mark(record, MarkPurpose.ENTRY_MARK)
         else:
             logger.warning("session reached the entry cutoff %s; no entries today", cutoff)
         left = self._exit_due_positions(cutoff, last_good)
@@ -211,6 +219,56 @@ class TradingBot:
                 back.quoted_at,
                 closed.exit.net_price,
             )
+
+    # Marks
+
+    def _previous_scan(self, today: date) -> ScanRecord | None:
+        """The previous session's scheduled scan: its spreads are the ones exiting today."""
+        try:
+            previous = self.calendar.previous_session(today)
+        except TradingCalendarError:
+            return None
+        done = [s for s in self.repository.scans_on(previous) if s.kind is ScanKind.SCHEDULED]
+        return done[-1] if done else None
+
+    def _mark(self, scan: ScanRecord | None, purpose: MarkPurpose) -> None:
+        """Both legs of every spread the scan built, traded or not, whatever its verdict, for
+        Phase 9. Best effort: a failure is logged and the session goes on.
+        shortcut: a session restarted after this step takes its marks again (rows with a later
+        taken_at); dedupe by (purpose, day, signal) if restarts become common."""
+        if scan is None:
+            logger.info("no scheduled scan to take the %s marks from", purpose.value)
+            return
+        spreads = [(s.spread, s.signal_id) for s in scan.signals if s.spread is not None]
+        legs = [c for spread, _ in spreads for c in (spread.front.contract, spread.back.contract)]
+        contracts = list(dict.fromkeys(legs))  # each contract once, in order
+        if not contracts:
+            return
+        try:
+            quotes = self.market_data.get_quotes(contracts)
+        except PortError as error:
+            logger.warning("%s marks not taken: %s", purpose.value, error)
+            return
+        now = self.clock.now()
+        marks = [
+            LegMark(
+                now,
+                purpose,
+                spread,
+                _prices_of(quotes, spread.front.contract),
+                _prices_of(quotes, spread.back.contract),
+                signal_id=signal_id,
+            )
+            for spread, signal_id in spreads
+        ]
+        self.repository.save_marks(marks)
+        logger.info(
+            "%d %s marks saved (%d of %d contracts quoted)",
+            len(marks),
+            purpose.value,
+            len(quotes),
+            len(contracts),
+        )
 
     # Entries
 
@@ -375,3 +433,10 @@ class TradingBot:
         remaining = (moment - self.clock.now()).total_seconds()
         if remaining > 0:
             self.clock.wait(remaining)
+
+
+def _prices_of(
+    quotes: Mapping[OptionContract, OptionQuote], contract: OptionContract
+) -> LegPrices | None:
+    quote = quotes.get(contract)
+    return None if quote is None else leg_prices(quote)

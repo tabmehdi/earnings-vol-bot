@@ -18,6 +18,7 @@ CONTRACT_PAGE_LIMIT = 10_000
 BAR_PAGE_LIMIT = 10_000
 AVAILABILITY_HORIZON_DAYS = 3 * 365
 SCREEN_BATCH_SIZE = 100  # underlyings per contracts request, to keep URLs short
+QUOTES_PER_REQUEST = 100  # Alpaca's limit on symbols per latest-quotes request
 NONE_NEAR_SPOT = "no contracts within strike range"
 NONE_LISTED = "no option contracts available"
 CODES = {
@@ -80,30 +81,44 @@ class AlpacaMarketData:
     def get_leg_quotes(
         self, contracts: Sequence[OptionContract]
     ) -> Mapping[OptionContract, OptionQuote]:
+        quotes = self.get_quotes(contracts)
+        for contract in contracts:
+            if contract not in quotes:
+                raise MarketDataError(f"no usable quote for {occ_symbol(contract)}")
+        return quotes
+
+    def get_quotes(
+        self, contracts: Sequence[OptionContract]
+    ) -> Mapping[OptionContract, OptionQuote]:
         by_symbol = {occ_symbol(contract): contract for contract in contracts}
-        params = {"symbols": ",".join(by_symbol), "feed": self._feeds.options}
+        symbols = list(by_symbol)
         url = f"{self._data_url}/v1beta1/options/quotes/latest"
-        try:
-            found = self._http.get(url, params, self._headers)["quotes"] or {}
-            quotes = {}
-            for symbol, contract in by_symbol.items():
-                if symbol not in found:
-                    raise MarketDataError(f"no quote for {symbol}")
-                market = found[symbol]
-                quotes[contract] = OptionQuote(
-                    contract,
-                    float(market["bp"]),
-                    float(market["ap"]),
-                    None,
-                    open_interest=0,  # not in this endpoint; it is on the recorded chain
-                    volume=0,
-                    quoted_at=_timestamp(market.get("t")),
-                )
-            return quotes
-        except HttpRequestError as error:
-            raise MarketDataError(f"leg quotes: {error}") from error
-        except (KeyError, TypeError, ValueError) as error:
-            raise MarketDataError(f"leg quotes: unusable quote: {error!r}") from error
+        quotes = {}
+        for start in range(0, len(symbols), QUOTES_PER_REQUEST):
+            batch = ",".join(symbols[start : start + QUOTES_PER_REQUEST])
+            params = {"symbols": batch, "feed": self._feeds.options}
+            try:
+                found = self._http.get(url, params, self._headers)["quotes"] or {}
+            except HttpRequestError as error:
+                raise MarketDataError(f"leg quotes: {error}") from error
+            except (KeyError, TypeError) as error:
+                raise MarketDataError(f"leg quotes: unusable answer: {error!r}") from error
+            for symbol, market in found.items():
+                if symbol not in by_symbol:
+                    continue
+                try:
+                    quotes[by_symbol[symbol]] = OptionQuote(
+                        by_symbol[symbol],
+                        float(market["bp"]),
+                        float(market["ap"]),
+                        None,
+                        open_interest=0,  # not in this endpoint; it is on the recorded chain
+                        volume=0,
+                        quoted_at=_timestamp(market.get("t")),
+                    )
+                except (KeyError, TypeError, ValueError):
+                    continue  # a crossed or malformed quote is no quote
+        return quotes
 
     def get_history(self, symbol: str, end: date, bars: int) -> PriceHistory:
         # Twice the session count plus a margin always spans enough weekends and holidays.

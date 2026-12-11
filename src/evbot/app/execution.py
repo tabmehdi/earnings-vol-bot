@@ -71,7 +71,10 @@ class ExecutionService:
     A calendar whose mid is at or below the minimum price has no value left (both legs deep in
     the money): no credit can close it. The walk stops (cancelling any live order) and the
     calendar is closed as a debit by legging out at the natural, the same price a debit
-    calendar order would get, unless that costs more than max_close_debit a spread.
+    calendar order would get, unless that costs more than max_close_debit a spread. So is a
+    natural-price close whose natural is a debit (front ask above back bid) on a good quote:
+    the mid may still show a credit, but no credit order can fill. Both need a two-sided
+    quote (a back bid and a front ask); a one-sided one is held like any bad quote.
 
     A close goes out as one calendar (mleg) order. If the broker refuses it, the calendar is
     closed leg by leg: first the short front is bought back (that removes the assignment
@@ -388,10 +391,10 @@ class ExecutionService:
                 fetched_at = self.clock.now()
                 natural = self._price(spread, intent, leg, None, quotes)
                 mid = _mid(spread, leg, quotes)
-                if checking and leg is None and mid <= MIN_PRICE:
+                debit = _close_debit(spread, quotes) if checking and leg is None else None
+                if debit is not None and mid <= MIN_PRICE:
                     # No value left, so no credit to ask for: the caller closes it as a debit.
-                    front, back = quotes[spread.front.contract], quotes[spread.back.contract]
-                    close_debit = round(front.ask - back.bid, 2)
+                    close_debit = debit
                     break
                 if checking:
                     sold, bought = _by_side(spread, intent, leg, quotes)
@@ -405,6 +408,11 @@ class ExecutionService:
                 ):
                     break  # filled, partly filled or ended during the hold: never re-price it
                 continue
+            if attempt is None and debit is not None and debit > 0:
+                # The natural stage of a good quote: a natural that is a debit can never fill
+                # as a credit, whatever the mid shows, so the caller closes it as a debit.
+                close_debit = debit
+                break
             index += 1
             paying = _pays(spread, intent, leg)
             if attempt is None:
@@ -740,6 +748,15 @@ def _replacement_number(live_client_order_id: str, base: str) -> int:
     if match is None:
         raise ValueError(f"{live_client_order_id} is not an order of {base}")
     return int(match[1])
+
+
+def _close_debit(spread: CalendarSpread, quotes: Quotes) -> float | None:
+    """What legging out at the natural costs a spread (front at its ask, back at its bid;
+    negative is a credit), or None for a one-sided quote, which is held, not closed on."""
+    front, back = quotes[spread.front.contract], quotes[spread.back.contract]
+    if front.ask <= 0 or back.bid <= 0:
+        return None
+    return round(front.ask - back.bid, 2)
 
 
 def _pays(spread: CalendarSpread, intent: OrderIntent, leg: SpreadLeg | None) -> bool:

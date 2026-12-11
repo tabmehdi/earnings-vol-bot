@@ -82,7 +82,8 @@ SETTINGS = SessionSettings(
     max_exit_walks=3,
     exit_natural_at=time(10, 0),
     exit_hard_stop=time(11, 0),
-    max_exit_walks_per_session=20,
+    natural_retry_seconds=180,
+    max_exit_walks_per_session=30,
 )
 SIZER = FixedRiskSizer(max_risk_per_trade_pct=0.02, max_contracts=10)
 RISK = RiskManager(
@@ -788,9 +789,8 @@ def test_the_exit_loop_stops_at_the_hard_stop_and_leaves_the_position_open(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     h = due_position_harness(fill_on_check=None)
-    h.bot = replace(h.bot, settings=replace(SETTINGS, max_exit_walks_per_session=999))
 
-    h.bot.run_session()
+    h.bot.run_session()  # the default cap of 30 walks lasts past 11:00
 
     assert closes(h) and all(t.submitted_at < at(THU, 11) for t in closes(h))
     assert all(order.is_done for order in h.broker.orders.values())  # the last one cancelled
@@ -800,13 +800,33 @@ def test_the_exit_loop_stops_at_the_hard_stop_and_leaves_the_position_open(
     assert "hard stop" in error.getMessage() and "check by hand" in error.getMessage()
 
 
+def test_a_capped_position_does_not_spin_the_loop_while_another_keeps_walking() -> None:
+    # The first position's third walk steps from 9:48:20 to 9:50 and caps it, with its next
+    # start due at 9:48:40, already past. The second, due at 9:47, walks at the natural from
+    # 9:50 and waits 180 s for its next walk: the loop must wait for that, not spin on the
+    # capped position's past start time.
+    repository = InMemoryTradeRepository()
+    repository.save_position(held_position())
+    late = replace(held_position(exit_at=at(THU, 9, 47)), position_id="AAPL-2026-11-19-late")
+    repository.save_position(late)
+    h = harness(events=(), repository=repository, fill_on_check=None)
+    settings = replace(
+        SETTINGS, max_exit_walks=99, exit_natural_at=time(9, 50), max_exit_walks_per_session=3
+    )
+    h.bot = replace(h.bot, settings=settings)
+
+    h.bot.run_session()
+
+    late_walks = {t.client_order_id for t in closes(h) if "late" in t.client_order_id}
+    assert len({cid.split("-r")[0] for cid in late_walks}) == 3
+
+
 def test_bad_quotes_until_the_hard_stop_send_nothing_and_stop_there(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     repository = InMemoryTradeRepository()
     repository.save_position(held_position())
     h = harness(events=(), repository=repository, market=docu_like_market(), fill_on_check=None)
-    h.bot = replace(h.bot, settings=replace(SETTINGS, max_exit_walks_per_session=999))
 
     h.bot.run_session()
 
@@ -872,13 +892,24 @@ def test_exit_attempts_on_a_broker_that_fails_at_once_are_a_walk_step_apart() ->
 def test_an_exit_that_fills_on_a_later_walk_closes_the_position() -> None:
     # The market only takes orders from 10:10: the walk working then fills, with no 15 min wait.
     h = due_position_harness(fill_from=at(THU, 10, 10))
-    # Natural walks run about 20 s apart, so 20 walks are used up by about 9:54.
-    h.bot = replace(h.bot, settings=replace(SETTINGS, max_exit_walks_per_session=999))
 
     h.bot.run_session()
 
     assert h.repository.open_positions() == ()
-    assert at(THU, 10, 9) <= closes(h)[-1].submitted_at < at(THU, 10, 10)
+    # Natural walks start 180 s apart: the first one after 10:10 fills.
+    assert at(THU, 10, 10) <= closes(h)[-1].submitted_at < at(THU, 10, 13)
+
+
+def test_natural_walks_start_natural_retry_seconds_apart() -> None:
+    h = due_position_harness(fill_on_check=None)
+
+    h.bot.run_session()
+
+    starts = sorted({t.submitted_at for t in closes(h) if "-r" not in t.client_order_id})
+    gaps = [b - a for a, b in pairwise(starts)]
+    assert gaps[0] == timedelta(seconds=100)  # walk 1 steps 5 x 20 s, walk 2 starts at once
+    assert all(gap >= timedelta(seconds=180) for gap in gaps[2:])  # from walk 3 on
+    assert len(starts) <= 30 and starts[-1] < at(THU, 11)
 
 
 def test_a_refused_calendar_exit_is_closed_leg_by_leg() -> None:

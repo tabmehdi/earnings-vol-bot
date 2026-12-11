@@ -558,6 +558,11 @@ DEC09_CHWY_LIKE = legs((6.00, 6.30), (6.00, 6.20))
 DEC09_CHWY_LIKE_LOWER_BACK = legs((6.00, 6.30), (5.90, 6.20))
 # Front 6.00/7.00 (mid 6.50): mid -0.40, and closing costs 7.00 - 6.00 = 1.00, above the cap.
 DEC09_CHWY_LIKE_TOO_DEAR = legs((6.00, 7.00), (6.00, 6.20))
+# Back 6.00/6.40 (mid 6.20): mid +0.05, still a credit at the mid, but the natural is
+# 6.00 - 6.30 = -0.30, a debit: the walk can never fill, so the natural stage legs out.
+DEC09_CHWY_LIKE_MID_CREDIT = legs((6.00, 6.30), (6.00, 6.40))
+# One-sided: the back has no bid. Mid 0.125 - 0.15 = -0.025, but this is a quote to wait out.
+NO_BID_ON_THE_BACK = legs((0.10, 0.20), (0.00, 0.25))
 
 
 def test_dec09_chwy_like_calendar_with_no_value_left_legs_out_at_the_natural_debit(
@@ -601,6 +606,36 @@ def test_a_debit_close_above_the_cap_sends_nothing_and_needs_a_hand(
     assert (closed, remaining) == (None, OPENED)
     (error,) = [r for r in caplog.records if r.levelno == logging.ERROR]
     assert "check by hand" in error.getMessage() and "1.00" in error.getMessage()
+
+
+def test_a_natural_debit_at_the_natural_stage_legs_out() -> None:
+    execution, broker, _ = sequenced(QuoteSequence([DEC09_CHWY_LIKE_MID_CREDIT]))
+
+    closed, _ = close_trade(execution, at_natural=True)
+
+    assert legs_sent(broker) == [SpreadLeg.FRONT, SpreadLeg.BACK]
+    assert [t.limit_price for t in broker.submitted] == [6.30, 6.00]
+    assert closed is not None and closed.exit is not None
+    assert closed.exit.net_price == pytest.approx(-0.30)
+
+
+def test_before_the_natural_stage_a_positive_mid_still_walks_for_a_credit() -> None:
+    execution, broker, _ = sequenced(
+        QuoteSequence([DEC09_CHWY_LIKE_MID_CREDIT]), fill_on_check=None
+    )
+
+    close_trade(execution)
+
+    assert set(legs_sent(broker)) == {None}  # calendar orders only: 0.05 down to 0.01
+
+
+def test_a_one_sided_quote_is_held_not_closed_as_a_debit() -> None:
+    execution, broker, _ = sequenced(QuoteSequence([NO_BID_ON_THE_BACK]), fill_on_check=None)
+
+    closed, remaining = close_trade(execution)
+
+    assert broker.submitted == []
+    assert (closed, remaining) == (None, OPENED)
 
 
 def test_value_gone_during_a_walk_cancels_the_live_order_and_legs_out() -> None:

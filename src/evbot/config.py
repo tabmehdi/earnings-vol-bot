@@ -36,6 +36,7 @@ class ScheduleConfig:
     max_exit_walks: int
     exit_natural_at: str
     exit_hard_stop: str
+    natural_retry_seconds: float
     max_exit_walks_per_session: int
 
 

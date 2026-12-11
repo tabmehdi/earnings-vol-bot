@@ -276,6 +276,7 @@ def session_settings(config: StrategyConfig) -> SessionSettings:
         max_exit_walks=schedule.max_exit_walks,
         exit_natural_at=time.fromisoformat(schedule.exit_natural_at),
         exit_hard_stop=time.fromisoformat(schedule.exit_hard_stop),
+        natural_retry_seconds=schedule.natural_retry_seconds,
         max_exit_walks_per_session=schedule.max_exit_walks_per_session,
     )
 

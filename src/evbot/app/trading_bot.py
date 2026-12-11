@@ -41,6 +41,7 @@ class SessionSettings:
     max_exit_walks: int  # from this walk on, an exit prices at the natural of a good quote
     exit_natural_at: time  # New York: ...and from this time, whichever comes first
     exit_hard_stop: time  # New York: exits stop here; what is left needs a hand
+    natural_retry_seconds: float  # natural-price walks of a position start this far apart
     max_exit_walks_per_session: int  # a position's exits stop for the day after this many
 
 
@@ -99,15 +100,17 @@ class TradingBot:
     # Exits
 
     def _exit_due_positions(self, until: datetime, cutoff: datetime) -> None:
-        """Walk after walk until every due position is out: the next round starts when the last
-        one ends, never sooner than one walk step after it started (a broker failing at once
-        must not spin). A position gets at most max_exit_walks_per_session walks. At the hard
-        stop the loop ends: the walk working then was cancelled at its deadline, and whatever
-        is still open stays open, due again next session. Walks are counted per position for
-        this session only; a restart counts again from one."""
+        """Walk after walk until every due position is out. A stepping walk is followed at
+        once by the next (never sooner than one walk step after it started, so a broker failing
+        at once cannot spin); a natural-price walk by the next natural_retry_seconds after it
+        started. A position gets at most max_exit_walks_per_session walks. At the hard stop
+        the loop ends: the walk working then was cancelled at its deadline, and whatever is
+        still open stays open, due again next session. Walks are counted per position for this
+        session only; a restart counts again from one."""
         s = self.settings
         hard_stop = self._today_at(s.exit_hard_stop)
         walks: dict[str, int] = {}
+        next_walk: dict[str, datetime] = {}  # when each position may start its next walk
         capped: set[str] = set()
         while True:
             due = []
@@ -125,22 +128,33 @@ class TradingBot:
                     )
             if not due:
                 return
-            round_started = self.clock.now()
-            for position in due:
-                if self.clock.now() >= hard_stop:
-                    break
-                position_id = position.position_id
-                walks[position_id] = walks.get(position_id, 0) + 1
-                self._exit(position, cutoff, walks[position_id])
-            if self.clock.now() >= hard_stop:
-                for position in self._due_positions():
+            now = self.clock.now()
+            if now >= hard_stop:
+                for position in due:
                     logger.error(
                         "%s: still open at the hard stop %s; exits stop for today, check by hand",
                         position.position_id,
                         s.exit_hard_stop.strftime("%H:%M"),
                     )
                 return
-            wake = round_started + timedelta(seconds=self.execution.pricing.step_seconds)
+            for position in due:
+                position_id = position.position_id
+                started = self.clock.now()
+                if started >= hard_stop or next_walk.get(position_id, started) > started:
+                    continue
+                walks[position_id] = walks.get(position_id, 0) + 1
+                natural = self._exit(position, cutoff, walks[position_id])
+                gap = s.natural_retry_seconds if natural else self.execution.pricing.step_seconds
+                next_walk[position_id] = started + timedelta(seconds=gap)
+            now = self.clock.now()
+            # Only positions that may still walk: a capped one's next start, already past,
+            # would make the loop spin.
+            waiting = [
+                next_walk.get(p.position_id, now)
+                for p in self._due_positions()
+                if walks.get(p.position_id, 0) < s.max_exit_walks_per_session
+            ]
+            wake = min([*waiting, hard_stop]) if waiting else now
             if wake >= until:
                 return  # the next session tries again
             self._wait_until(wake)
@@ -153,11 +167,11 @@ class TradingBot:
             if not p.exit_failed and p.exit_at is not None and p.exit_at <= now
         ]
 
-    def _exit(self, position: Position, cutoff: datetime, walk: int) -> None:
+    def _exit(self, position: Position, cutoff: datetime, walk: int) -> bool:
         """One exit walk, the walk-th for this position today. It steps from the mid, and
         prices at the natural of a good quote from max_exit_walks or exit_natural_at. It never
         runs past the hard stop, nor past cutoff (close - 5 today): no exit order is sent, or
-        walked, after it."""
+        walked, after it. Returns True for a natural-price walk."""
         now = self.clock.now()
         if now >= cutoff:
             logger.warning(
@@ -165,7 +179,7 @@ class TradingBot:
                 position.position_id,
                 cutoff,
             )
-            return
+            return False
         s = self.settings
         natural_at, hard_stop = self._today_at(s.exit_natural_at), self._today_at(s.exit_hard_stop)
         at_natural = walk >= s.max_exit_walks or now >= natural_at
@@ -178,7 +192,7 @@ class TradingBot:
             closed, _ = self.execution.close(position, client_order_id, walk_deadline, at_natural)
         except PortError as error:
             logger.error("%s: exit attempt failed: %s", position.position_id, error)
-            return
+            return at_natural
         if closed is not None and closed.exit is not None:
             logger.info(
                 "%s: closed %d at %.2f",
@@ -186,6 +200,7 @@ class TradingBot:
                 closed.entry.quantity,
                 closed.exit.net_price,
             )
+        return at_natural
 
     def _today_at(self, moment: time) -> datetime:
         today = self.clock.now().astimezone(NEW_YORK).date()

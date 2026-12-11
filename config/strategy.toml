@@ -20,12 +20,14 @@ entry_cutoff_minutes_before_close = 5   # no new order after this
 recheck_count = 2               # fresh looks at the candidates before entering
 recheck_gap_seconds = 60
 # A failed exit walk is followed at once by the next. From this walk, or exit_natural_at
-# (whichever comes first), an exit prices at the natural of a good quote. At exit_hard_stop
-# the exits stop: what is still open is logged (check by hand) and tried again next session.
+# (whichever comes first), an exit prices at the natural of a good quote, one walk every
+# natural_retry_seconds. At exit_hard_stop the exits stop: what is still open is logged
+# (check by hand) and tried again next session.
 max_exit_walks = 3
 exit_natural_at = "10:00"       # New York
 exit_hard_stop = "11:00"        # New York
-max_exit_walks_per_session = 20 # a safety net: a position's exits stop for the day after this
+natural_retry_seconds = 180     # 9:45 to 11:00 is then about 25 walks
+max_exit_walks_per_session = 30 # a safety net: a position's exits stop for the day after this
 
 [pricing]
 risk_free_rate = 0.045          # fallback when FRED is unavailable or FRED_API_KEY is unset

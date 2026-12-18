@@ -52,7 +52,6 @@ class MetricsConfig:
 class MarketDataConfig:
     data_base_url: str
     trading_base_url: str
-    earnings_url: str
     options_feed: str
     spot_feed: str
     history_feed: str
@@ -63,7 +62,6 @@ class MarketDataConfig:
     backoff_seconds: float
     timeout_seconds: float
     alpaca_requests_per_minute: int
-    nasdaq_requests_per_minute: int
     fred_url: str
     fred_series: str
     fred_requests_per_minute: int
@@ -111,6 +109,9 @@ class FillsConfig:
 
 @dataclass(frozen=True, slots=True)
 class EarningsConfig:
+    earningsapi_url: str
+    finnhub_url: str
+    requests_per_minute: int
     retry_minutes: float
     refresh_minutes_before_close: int
 

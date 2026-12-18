@@ -12,7 +12,6 @@ from evbot.adapters.earningsapi_calendar import EarningsApiCalendar
 from evbot.adapters.finnhub_earnings_calendar import FinnhubEarningsCalendar
 from evbot.adapters.jsonl_trade_repository import JsonlTradeRepository
 from evbot.adapters.market_clock import MarketClock
-from evbot.adapters.nasdaq_earnings_calendar import NasdaqEarningsCalendar
 from evbot.adapters.parquet_snapshot_store import ParquetSnapshotStore
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.options import OptionContract, OptionRight
@@ -63,16 +62,6 @@ def test_clock_is_timezone_aware(clock: Clock) -> None:
 # EarningsCalendar
 
 
-def nasdaq() -> NasdaqEarningsCalendar:
-    def handler(request: SeenRequest) -> Response:
-        if request.url.params["date"] == REPORT_DAY.isoformat():
-            row = {"symbol": "AAPL", "time": "time-pre-market"}
-            return response(200, {"data": {"rows": [row]}})
-        return response(200, {"data": {"rows": None}})
-
-    return NasdaqEarningsCalendar(json_client(handler, max_retries=0), "https://nasdaq.test/x")
-
-
 def earningsapi() -> EarningsApiCalendar:
     def handler(request: SeenRequest) -> Response:
         if request.url.params["date"] == REPORT_DAY.isoformat():
@@ -91,11 +80,11 @@ def finnhub() -> FinnhubEarningsCalendar:
     return FinnhubEarningsCalendar(json_client(handler, max_retries=0), "https://f.test/x", "t")
 
 
-@pytest.fixture(params=["fake", "nasdaq", "earningsapi", "finnhub"])
+@pytest.fixture(params=["fake", "earningsapi", "finnhub"])
 def earnings(request: pytest.FixtureRequest) -> EarningsCalendar:
     if request.param == "fake":
         return FakeEarningsCalendar((EarningsEvent("AAPL", REPORT_DAY, ReportTiming.BMO),))
-    adapters = {"nasdaq": nasdaq, "earningsapi": earningsapi, "finnhub": finnhub}
+    adapters = {"earningsapi": earningsapi, "finnhub": finnhub}
     return adapters[request.param]()
 
 

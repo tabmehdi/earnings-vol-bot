@@ -1,7 +1,7 @@
 """Calls the real services. Run in US market hours: quotes older than 5 min are dropped."""
 
 import os
-from datetime import timedelta
+from datetime import date, timedelta
 
 import pytest
 import requests
@@ -9,10 +9,11 @@ from dotenv import load_dotenv
 
 from evbot.adapters.alpaca_market_data import AlpacaMarketData
 from evbot.adapters.alpaca_trading_calendar import AlpacaTradingCalendar
+from evbot.adapters.earningsapi_calendar import EarningsApiCalendar
+from evbot.adapters.finnhub_earnings_calendar import FinnhubEarningsCalendar
 from evbot.adapters.fred_risk_free_rate import FredRiskFreeRate
 from evbot.adapters.http_client import RequestsJsonHttpClient
 from evbot.adapters.market_clock import MarketClock
-from evbot.adapters.nasdaq_earnings_calendar import NasdaqEarningsCalendar
 from evbot.config import load_config
 from evbot.domain.snapshots import DataFeeds
 
@@ -23,7 +24,7 @@ CONFIG = load_config().market_data
 
 @pytest.fixture
 def http() -> RequestsJsonHttpClient:
-    """Alpaca's client; Nasdaq gets its own session below, as in main_live."""
+    """Alpaca's client; each earnings source gets its own session below, as in main_live."""
     return client_on_new_session()
 
 
@@ -88,13 +89,41 @@ def test_fred_answers_on_a_weekend_with_the_last_trading_days_value(
     assert fred.rate_on(last_saturday) == fred.rate_on(previous_friday)
 
 
-def test_nasdaq_returns_a_list_for_the_coming_week() -> None:
-    calendar = NasdaqEarningsCalendar(client_on_new_session(), CONFIG.earnings_url)
-    today = MarketClock().now().date()
+def earnings_key(name: str) -> str:
+    load_dotenv()
+    key = os.environ.get(name)
+    if not key:
+        pytest.skip(f"{name} is not set")
+    return key
 
-    found = [calendar.events_on(today + timedelta(days=offset)) for offset in range(7)]
 
-    assert any(found), "expected at least one earnings report within a week"
+def next_weekday() -> date:
+    day = date.today() + timedelta(days=1)  # shortcut: holidays are not skipped, a test only
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return day
+
+
+def test_earningsapi_lists_a_weekdays_reports() -> None:
+    url = load_config().earnings.earningsapi_url
+    day = next_weekday()
+    calendar = EarningsApiCalendar(client_on_new_session(), url, earnings_key("EARNINGSAPI_KEY"))
+
+    events = calendar.events_on(day)
+
+    assert all(event.report_date == day for event in events)
+
+
+def test_finnhub_lists_a_weekdays_reports() -> None:
+    url = load_config().earnings.finnhub_url
+    day = next_weekday()
+    calendar = FinnhubEarningsCalendar(
+        client_on_new_session(), url, earnings_key("FINNHUB_API_KEY")
+    )
+
+    events = calendar.events_on(day)
+
+    assert all(event.report_date == day for event in events)
 
 
 def test_alpaca_calendar_finds_real_sessions(calendar: AlpacaTradingCalendar) -> None:

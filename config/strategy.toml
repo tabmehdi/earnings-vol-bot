@@ -32,7 +32,6 @@ max_iv_input_spread_pct = 0.50  # a wider quote has no meaningful mid to solve a
 [market_data]
 data_base_url = "https://data.alpaca.markets"
 trading_base_url = "https://paper-api.alpaca.markets"
-earnings_url = "https://api.nasdaq.com/api/calendar/earnings"
 options_feed = "indicative"    # quotes only; indicative trades are delayed 15 minutes
 spot_feed = "iex"
 history_feed = "sip"           # allowed on the free plan for completed sessions
@@ -43,7 +42,6 @@ max_retries = 4
 backoff_seconds = 1.0
 timeout_seconds = 20.0
 alpaca_requests_per_minute = 180   # the free plan allows 200
-nasdaq_requests_per_minute = 30
 fred_url = "https://api.stlouisfed.org/fred/series/observations"
 fred_series = "DGS3MO"           # 3-month Treasury constant maturity, in percent
 fred_requests_per_minute = 30    # FRED allows 120; a scan makes one request
@@ -87,6 +85,9 @@ quote_retry_seconds = 60
 # The session fetches the calendar at its start and once more at close - 45 (the scan uses
 # that list if it came, else the first); a failed fetch is retried this often, and once more
 # at the scan. EarningsAPI's free tier allows 600 calls in 30 days: a normal day makes 4.
+earningsapi_url = "https://api.earningsapi.com/v2/calendar/earnings"   # first; EARNINGSAPI_KEY
+finnhub_url = "https://finnhub.io/api/v1/calendar/earnings"           # if it fails; FINNHUB_API_KEY
+requests_per_minute = 30         # each; EarningsAPI allows 60, Finnhub 60 on its free tiers
 retry_minutes = 30
 refresh_minutes_before_close = 45
 

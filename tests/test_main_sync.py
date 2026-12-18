@@ -631,6 +631,22 @@ def test_an_unreachable_database_warns_and_fails_for_the_next_run_to_retry(
     assert "next run retries" in warning.getMessage()
 
 
+def test_a_sync_already_running_makes_the_timer_run_do_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://evbot@db.invalid/evbot")  # never reached
+    held = ScanLock(tmp_path / "data" / "locks" / "sync.lock")
+    assert held.acquire()
+
+    with caplog.at_level(logging.INFO):
+        assert main_sync.main([]) == 0
+
+    assert "another sync is running" in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    held.release()
+
+
 @pytest.mark.postgres
 @needs_postgres
 def test_the_sessions_background_copy_lands_a_saved_position_in_postgres(

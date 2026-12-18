@@ -3,8 +3,8 @@
 # a systemd timer at [schedule].session_start New York time on weekdays. The session itself
 # skips market holidays and reads each day's open and close (early closes included).
 # It also removes the scan-only timer an older install may have left: the session runs the scan.
-# With DATABASE_URL in .env, it adds a weekday timer at [sync].start for the day's quote audit
-# and then the Postgres sync;
+# With DATABASE_URL in .env, it adds the Postgres sync every 15 minutes (9:30 to 16:30) and,
+# at [sync].eod_start, the day's quote audit then a sync;
 # with EVBOT_BACKUP_BUCKET too, pg_dump 17 and a Saturday timer for scripts/backup.sh.
 # Run from the cloned repository as a user with sudo rights:
 #   bash scripts/install_session.sh
@@ -98,17 +98,27 @@ sudo systemctl enable --now "${SERVICE}.timer"
 systemctl list-timers "${SERVICE}.timer" --no-pager
 echo "Installed. Logs: ${REPO_DIR}/data/logs/session_<date>.log and journalctl -u ${SERVICE}.service"
 
-echo "== database sync timer"
+echo "== database sync timers"
 SYNC=evbot-sync
+EOD=evbot-eod
 if grep -q '^DATABASE_URL=' .env; then
-  SYNC_START="$("$REPO_DIR/.venv/bin/python" -c \
-    'from evbot.config import load_config; print(load_config().sync.start)')"
-  if [[ ! "$SYNC_START" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
-    echo "[sync].start must be HH:MM, got '$SYNC_START'" >&2
+  EOD_START="$("$REPO_DIR/.venv/bin/python" -c \
+    'from evbot.config import load_config; print(load_config().sync.eod_start)')"
+  if [[ ! "$EOD_START" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+    echo "[sync].eod_start must be HH:MM, got '$EOD_START'" >&2
     exit 1
   fi
-  SYNC_CALENDAR="Mon..Fri *-*-* ${SYNC_START}:00 America/New_York"
-  systemd-analyze calendar "$SYNC_CALENDAR"
+  # The session copies its own writes within seconds; this grid catches anything else
+  # (a database outage, the quote audit, a preview): every 15 minutes, 9:30 to 16:30.
+  SYNC_CALENDARS=(
+    "Mon..Fri *-*-* 09:30,45:00 America/New_York"
+    "Mon..Fri *-*-* 10..15:00/15:00 America/New_York"
+    "Mon..Fri *-*-* 16:00,15,30:00 America/New_York"
+  )
+  EOD_CALENDAR="Mon..Fri *-*-* ${EOD_START}:00 America/New_York"
+  for calendar in "${SYNC_CALENDARS[@]}" "$EOD_CALENDAR"; do
+    systemd-analyze calendar "$calendar" >/dev/null
+  done
 
   sudo tee "/etc/systemd/system/${SYNC}.service" >/dev/null <<UNIT
 [Unit]
@@ -120,21 +130,19 @@ After=network-online.target
 Type=oneshot
 User=${RUN_USER}
 WorkingDirectory=${REPO_DIR}
-# The day's quote audit first, so its calendar prints sync the same evening; '-': a failed
-# audit never stops the sync.
-ExecStartPre=-${REPO_DIR}/.venv/bin/python -m evbot.main_live quote-audit --daily
 ExecStart=${REPO_DIR}/.venv/bin/python -m evbot.main_sync
 # A failure (database down) is retried by the next run; nothing restarts it sooner.
-TimeoutStartSec=30min
+TimeoutStartSec=10min
 UNIT
 
   sudo tee "/etc/systemd/system/${SYNC}.timer" >/dev/null <<UNIT
 [Unit]
-Description=Sync the evbot records to Postgres at ${SYNC_START} New York time on weekdays
+Description=Sync the evbot records to Postgres every 15 minutes, 9:30 to 16:30 New York, weekdays
 
 [Timer]
-OnCalendar=${SYNC_CALENDAR}
-# Missed while the VM was off: run on boot.
+OnCalendar=${SYNC_CALENDARS[0]}
+OnCalendar=${SYNC_CALENDARS[1]}
+OnCalendar=${SYNC_CALENDARS[2]}
 Persistent=true
 Unit=${SYNC}.service
 
@@ -142,12 +150,44 @@ Unit=${SYNC}.service
 WantedBy=timers.target
 UNIT
 
+  sudo tee "/etc/systemd/system/${EOD}.service" >/dev/null <<UNIT
+[Unit]
+Description=evbot end of day: the quote audit, then the sync
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=${RUN_USER}
+WorkingDirectory=${REPO_DIR}
+# The audit first, so its calendar prints sync at once; '-': a failed audit never stops the
+# sync. ${EOD_START}: the latest audit window ends at close - 5 and Alpaca's trades are 15
+# minutes late, so the day's trades are complete.
+ExecStart=-${REPO_DIR}/.venv/bin/python -m evbot.main_live quote-audit --daily
+ExecStart=${REPO_DIR}/.venv/bin/python -m evbot.main_sync
+TimeoutStartSec=30min
+UNIT
+
+  sudo tee "/etc/systemd/system/${EOD}.timer" >/dev/null <<UNIT
+[Unit]
+Description=evbot end of day at ${EOD_START} New York time on weekdays
+
+[Timer]
+OnCalendar=${EOD_CALENDAR}
+# Missed while the VM was off: run on boot.
+Persistent=true
+Unit=${EOD}.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+
   sudo systemctl daemon-reload
-  sudo systemctl enable --now "${SYNC}.timer"
-  systemctl list-timers "${SYNC}.timer" --no-pager
-  echo "Sync logs: journalctl -u ${SYNC}.service"
+  sudo systemctl enable --now "${SYNC}.timer" "${EOD}.timer"
+  systemctl list-timers "${SYNC}.timer" "${EOD}.timer" --no-pager
+  echo "Sync logs: journalctl -u ${SYNC}.service -u ${EOD}.service"
 else
-  echo "No DATABASE_URL in .env: the database sync timer is not installed."
+  echo "No DATABASE_URL in .env: the database sync timers are not installed."
 fi
 
 echo "== weekly backup timer"

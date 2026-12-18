@@ -38,6 +38,15 @@ def test_default_config_loads_the_earnings_schedule(monkeypatch: pytest.MonkeyPa
     assert (earnings.retry_minutes, earnings.refresh_minutes_before_close) == (30, 45)
 
 
+def test_default_config_loads_the_sync_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+
+    sync = load_config().sync
+
+    assert sync.eod_start == "16:15"
+    assert (sync.flush_seconds, sync.retry_max_seconds, sync.stop_timeout_seconds) == (2, 300, 20)
+
+
 def test_misspelled_key_is_rejected(tmp_path: Path) -> None:
     text = DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")
     path = tmp_path / "strategy.toml"

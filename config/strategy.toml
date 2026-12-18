@@ -101,8 +101,9 @@ trades_dir = "data/trades"
 [sync]
 # The database backfill starts here (ADR 0008); positions are always copied.
 since = "2026-11-16"
-# New York time of the weekday sync timer: after the session, early closes included.
-start = "16:30"
+# New York time of the end-of-day run (quote audit, then sync): the latest audit window ends
+# at close - 5 and Alpaca's trades are 15 minutes late. A 15-minute grid syncs during the day.
+eod_start = "16:15"
 # The session copies each record it writes within seconds, from a background thread.
 flush_seconds = 2
 retry_max_seconds = 300

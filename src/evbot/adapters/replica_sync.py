@@ -129,9 +129,7 @@ class ReplicaWorker:
             return False
         started = self._monotonic()
         try:
-            if self._replica is None:
-                self._replica = self._open_replica()
-            copied, unchanged = copy_files(self._local, self._replica, self._since, names)
+            copied, unchanged = self._copy(names)
         except Exception as error:  # never let the thread die: the session must go on
             logger.warning("copy to the database failed, retrying: %s", error)
             self._close()
@@ -147,6 +145,22 @@ class ReplicaWorker:
         else:
             logger.info("synced %d files in %.1f s", copied, elapsed)
         return True
+
+    def _copy(self, names: set[str] | None) -> tuple[int, int]:
+        """A connection the database dropped while idle (hours between the exits and the scan)
+        is reopened once at once, without a warning; any other failure is raised."""
+        reused = self._replica is not None
+        if self._replica is None:
+            self._replica = self._open_replica()
+        try:
+            return copy_files(self._local, self._replica, self._since, names)
+        except Exception as error:
+            if not (reused and _dropped(error)):
+                raise
+        self._close()
+        self._replica = self._open_replica()
+        logger.info("reconnected to Postgres")
+        return copy_files(self._local, self._replica, self._since, names)
 
     def _run(self) -> None:
         delay = 0.0
@@ -191,3 +205,9 @@ class ReplicaWorker:
             except Exception as error:
                 logger.warning("could not close the database connection: %s", error)
             self._replica = None
+
+
+def _dropped(error: BaseException) -> bool:
+    """A lost connection, raised by psycopg or wrapped by the replica (RepositoryError)."""
+    lost = (psycopg.OperationalError, psycopg.InterfaceError)
+    return isinstance(error, lost) or isinstance(error.__cause__, lost)

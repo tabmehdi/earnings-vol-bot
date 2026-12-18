@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 
+import psycopg
 import pytest
 
 from evbot.adapters.jsonl_trade_repository import JsonlTradeRepository
@@ -22,6 +23,7 @@ class FakeReplica:
     synced: dict[str, str] = field(default_factory=dict)
     failing: frozenset[str] = frozenset()
     saved: list[str] = field(default_factory=list)
+    drops: int = 0  # the next saves that find the connection gone
 
     def synced_files(self) -> dict[str, str]:
         return dict(self.synced)
@@ -29,6 +31,10 @@ class FakeReplica:
     def save(self, file: RecordFile) -> None:
         if file.name in self.failing:
             raise RepositoryError(f"cannot sync {file.name}: connection lost")
+        if self.drops:
+            self.drops -= 1
+            lost = psycopg.OperationalError("server closed the connection unexpectedly")
+            raise RepositoryError(f"cannot sync {file.name}: {lost}") from lost
         self.synced[file.name] = file.sha256
         self.saved.append(file.name)
 
@@ -219,3 +225,60 @@ def test_a_database_that_never_answers_never_stops_the_session(
         copier.stop(timeout=3)
 
     assert opener.replica.saved == []
+
+
+# A connection the database dropped while idle
+
+
+def synced_once(tmp_path: Path) -> tuple[JsonlTradeRepository, Opener, ReplicaWorker]:
+    repo, opener = local(tmp_path), Opener()
+    copier = worker(repo, opener)
+    assert copier.flush()
+    repo.save_session(replace(SESSION, errors=2))
+    copier.notify("trades/sessions.jsonl")
+    return repo, opener, copier
+
+
+def test_a_dropped_idle_connection_is_reopened_at_once_without_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, opener, copier = synced_once(tmp_path)
+    opener.replica.drops = 1
+
+    with caplog.at_level(logging.INFO):
+        assert copier.flush()
+
+    assert opener.opened == 2 and opener.replica.saved[-1] == "trades/sessions.jsonl"
+    assert "reconnected to Postgres" in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_a_reconnect_that_fails_too_warns(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    _, opener, copier = synced_once(tmp_path)
+    opener.replica.drops = 2
+
+    with caplog.at_level(logging.WARNING):
+        assert not copier.flush()
+
+    assert opener.opened == 2  # one reconnect, not more
+    assert "copy to the database failed, retrying" in caplog.text
+
+
+def test_any_other_failure_is_not_retried_at_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, opener, copier = synced_once(tmp_path)
+    opener.replica.failing = frozenset({"trades/sessions.jsonl"})
+
+    with caplog.at_level(logging.INFO):
+        assert not copier.flush()
+
+    assert opener.opened == 1 and "reconnected" not in caplog.text
+
+
+def test_a_first_connection_that_fails_is_not_retried_at_once(tmp_path: Path) -> None:
+    opener = Opener(failures=1)
+
+    assert not worker(local(tmp_path), opener).flush()
+
+    assert opener.opened == 0 and opener.failures == 0

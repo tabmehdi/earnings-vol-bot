@@ -8,6 +8,8 @@ import pytest
 from requests import Response
 
 from evbot.adapters.alpaca_trading_calendar import AlpacaTradingCalendar
+from evbot.adapters.earningsapi_calendar import EarningsApiCalendar
+from evbot.adapters.finnhub_earnings_calendar import FinnhubEarningsCalendar
 from evbot.adapters.jsonl_trade_repository import JsonlTradeRepository
 from evbot.adapters.market_clock import MarketClock
 from evbot.adapters.nasdaq_earnings_calendar import NasdaqEarningsCalendar
@@ -71,11 +73,30 @@ def nasdaq() -> NasdaqEarningsCalendar:
     return NasdaqEarningsCalendar(json_client(handler, max_retries=0), "https://nasdaq.test/x")
 
 
-@pytest.fixture(params=["fake", "adapter"])
+def earningsapi() -> EarningsApiCalendar:
+    def handler(request: SeenRequest) -> Response:
+        if request.url.params["date"] == REPORT_DAY.isoformat():
+            return response(200, {"pre": [{"symbol": "AAPL"}], "after": [], "notSupplied": []})
+        return response(200, {"pre": [], "after": [], "notSupplied": []})
+
+    return EarningsApiCalendar(json_client(handler, max_retries=0), "https://e.test/x", "key")
+
+
+def finnhub() -> FinnhubEarningsCalendar:
+    def handler(request: SeenRequest) -> Response:
+        day = request.url.params["from"]
+        rows = [{"symbol": "AAPL", "date": day, "hour": "bmo"}] if day == "2026-11-10" else []
+        return response(200, {"earningsCalendar": rows})
+
+    return FinnhubEarningsCalendar(json_client(handler, max_retries=0), "https://f.test/x", "t")
+
+
+@pytest.fixture(params=["fake", "nasdaq", "earningsapi", "finnhub"])
 def earnings(request: pytest.FixtureRequest) -> EarningsCalendar:
     if request.param == "fake":
         return FakeEarningsCalendar((EarningsEvent("AAPL", REPORT_DAY, ReportTiming.BMO),))
-    return nasdaq()
+    adapters = {"nasdaq": nasdaq, "earningsapi": earningsapi, "finnhub": finnhub}
+    return adapters[request.param]()
 
 
 def test_events_on_returns_that_days_reports(earnings: EarningsCalendar) -> None:

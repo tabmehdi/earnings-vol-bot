@@ -2,6 +2,7 @@
 
 import json
 import logging
+import threading
 import uuid
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -14,6 +15,7 @@ import pytest
 from evbot import main_sync
 from evbot.adapters.jsonl_trade_repository import JsonlTradeRepository
 from evbot.adapters.postgres_replica import SIGNAL_NAMESPACE, PostgresReplica
+from evbot.adapters.replica_sync import ReplicaWorker
 from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.marks import LegMark, MarkPurpose
@@ -40,6 +42,7 @@ from evbot.domain.signals import (
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position, SpreadCostEstimate
 from evbot.ports.errors import RepositoryError
+from evbot.scan_lock import ScanLock
 from tests.conftest import needs_postgres
 
 NEW_YORK = ZoneInfo("America/New_York")
@@ -626,3 +629,39 @@ def test_an_unreachable_database_warns_and_fails_for_the_next_run_to_retry(
     (warning,) = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert warning.levelname == "WARNING"
     assert "next run retries" in warning.getMessage()
+
+
+@pytest.mark.postgres
+@needs_postgres
+def test_the_sessions_background_copy_lands_a_saved_position_in_postgres(
+    connection: Any, tmp_path: Path
+) -> None:
+    class KeptOpen(PostgresReplica):
+        def close(self) -> None:
+            pass  # the fixture's connection, rolled back after the test
+
+    copier_box: list[ReplicaWorker] = []
+    file_lock = threading.Lock()
+    write_records(tmp_path)  # the history, already on disk
+    local = JsonlTradeRepository(
+        tmp_path / "signals",
+        tmp_path / "trades",
+        on_write=lambda name: copier_box[0].notify(name),
+        file_lock=file_lock,
+    )
+    copier = ReplicaWorker(
+        lambda: KeptOpen(connection),
+        JsonlTradeRepository(tmp_path / "signals", tmp_path / "trades", file_lock=file_lock),
+        SINCE,
+        ScanLock(tmp_path / "locks" / "sync.lock"),
+        flush_seconds=0.01,
+        retry_max_seconds=0.05,
+    )
+    copier_box.append(copier)
+    copier.start()
+
+    local.save_position(replace(POSITION, position_id="AAPL-bg", entry_signal_id=""))
+    copier.stop(timeout=10)
+
+    found = rows(connection, "select position_id from positions order by 1")
+    assert ("AAPL-bg",) in found and (POSITION_ID,) in found  # the new one and the history

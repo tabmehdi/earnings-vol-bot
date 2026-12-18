@@ -171,6 +171,9 @@ class PostgresReplica:
             raise RepositoryError(f"cannot read synced_files: {error}") from error
         return {name: sha256 for name, sha256 in rows}
 
+    def close(self) -> None:
+        self._connection.close()
+
     def save(self, file: RecordFile) -> None:
         try:
             with self._connection.transaction():

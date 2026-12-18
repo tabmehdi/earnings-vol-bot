@@ -6,6 +6,7 @@ import os
 import re
 import signal
 import sys
+import threading
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -26,7 +27,9 @@ from evbot.adapters.http_client import JsonGetter, RequestsJsonHttpClient
 from evbot.adapters.jsonl_trade_repository import JsonlTradeRepository
 from evbot.adapters.market_clock import MarketClock
 from evbot.adapters.parquet_snapshot_store import ParquetSnapshotStore
+from evbot.adapters.postgres_replica import PostgresReplica
 from evbot.adapters.rate_limiter import TokenBucket
+from evbot.adapters.replica_sync import MIGRATIONS, ReplicaWorker, connect
 from evbot.app.earnings_sources import FallbackEarningsCalendar
 from evbot.app.paper_account import PaperAccount
 from evbot.app.quote_audit import (
@@ -170,6 +173,7 @@ def build_scanner(
     key_id: str,
     secret_key: str,
     rates: FredRiskFreeRate | None = None,
+    repository: JsonlTradeRepository | None = None,
 ) -> Scanner:
     market = config.market_data
     calendar = AlpacaTradingCalendar(alpaca_http, market.trading_base_url, key_id, secret_key)
@@ -179,9 +183,8 @@ def build_scanner(
         earnings=earnings,
         market_data=build_market_data(config, clock, alpaca_http, key_id, secret_key),
         store=ParquetSnapshotStore(Path(config.storage.snapshot_dir)),
-        repository=JsonlTradeRepository(
-            Path(config.storage.signals_dir), Path(config.storage.trades_dir)
-        ),
+        repository=repository
+        or JsonlTradeRepository(Path(config.storage.signals_dir), Path(config.storage.trades_dir)),
         evaluator=build_evaluator(config),
         scheduler=TradeScheduler(
             calendar,
@@ -203,6 +206,35 @@ def build_rates(
         return None
     http = build_http(config, session, config.fred_requests_per_minute)
     return FredRiskFreeRate(http, config.fred_url, config.fred_series, api_key)
+
+
+def build_replica_worker(
+    config: StrategyConfig, database_url: str, file_lock: threading.Lock
+) -> ReplicaWorker:
+    """The session's background copy to Postgres: its own read-only view of the records,
+    sharing the writers' file lock, and the machine-wide sync lock the sync job also takes."""
+
+    def open_replica() -> PostgresReplica:
+        connection = connect(database_url)
+        try:
+            replica = PostgresReplica(connection)
+            replica.apply_migrations(MIGRATIONS)
+        except Exception:
+            connection.close()
+            raise
+        return replica
+
+    storage, sync = config.storage, config.sync
+    return ReplicaWorker(
+        open_replica,
+        JsonlTradeRepository(
+            Path(storage.signals_dir), Path(storage.trades_dir), file_lock=file_lock
+        ),
+        date.fromisoformat(sync.since),
+        ScanLock(Path(storage.locks_dir) / "sync.lock"),
+        sync.flush_seconds,
+        sync.retry_max_seconds,
+    )
 
 
 def build_trading_bot(config: StrategyConfig, clock: MarketClock, scanner: Scanner) -> TradingBot:
@@ -528,7 +560,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     config = load_config()
     if args.command == "session":
-        _run_session(config, key_id, secret_key, fred_key, keys)
+        _run_session(config, key_id, secret_key, fred_key, keys, os.environ.get("DATABASE_URL"))
     else:
         _run_preview(config, key_id, secret_key, fred_key, keys, tickers, args.limit)
 
@@ -643,10 +675,12 @@ def _run_session(
     secret_key: str,
     fred_key: str | None,
     keys: EarningsKeys,
+    database_url: str | None = None,
 ) -> None:
     """Exit code 1 lets systemd restart a crash; 2 (configuration) stops it. Every run,
     whatever happens, appends one line to the sessions log: a stop by systemd (SIGTERM)
-    becomes exit 143 through the same finally."""
+    becomes exit 143 through the same finally. With a database, every record written is
+    copied to it within seconds by a background thread, which trading never waits on."""
     previous = signal.signal(signal.SIGTERM, _stop)
     clock = MarketClock()
     started = clock.now()
@@ -655,16 +689,24 @@ def _run_session(
     errors = _ErrorCount()
     logger.addHandler(errors)
     lock = ScanLock(Path(config.storage.locks_dir) / f"session_{today:%Y-%m-%d}.lock")
+    file_lock = threading.Lock()
+    worker = build_replica_worker(config, database_url, file_lock) if database_url else None
     repository = JsonlTradeRepository(
-        Path(config.storage.signals_dir), Path(config.storage.trades_dir)
+        Path(config.storage.signals_dir),
+        Path(config.storage.trades_dir),
+        on_write=worker.notify if worker else None,
+        file_lock=file_lock,
     )
-    status, equity = "failed", None
+    status, equity, syncing = "failed", None, False
     try:
         if not lock.acquire():
             status = "already_running"
             logger.info("another session is running (lock %s); exiting", lock.path)
             return
         logger.info("session started for %s", today)
+        if worker is not None:
+            worker.start()
+            syncing = True
         if not (keys.earningsapi or keys.finnhub):
             logger.error("no earnings calendar key (EARNINGSAPI_KEY, FINNHUB_API_KEY): exits only")
         market = config.market_data
@@ -683,7 +725,9 @@ def _run_session(
                 keys,
             )
             rates = build_rates(market, fred_session, fred_key)
-            scanner = build_scanner(config, clock, alpaca_http, earnings, key_id, secret_key, rates)
+            scanner = build_scanner(
+                config, clock, alpaca_http, earnings, key_id, secret_key, rates, repository
+            )
             bot = build_trading_bot(config, clock, scanner)
             bot.run_session()
             equity = bot.equity()
@@ -696,6 +740,8 @@ def _run_session(
         raise SystemExit(1) from None
     finally:
         _record_session(repository, today, started, clock.now(), status, equity, errors.count)
+        if worker is not None and syncing:
+            worker.stop(config.sync.stop_timeout_seconds)  # the session line too
         lock.release()
         signal.signal(signal.SIGTERM, previous)
         logger.removeHandler(errors)

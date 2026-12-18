@@ -103,3 +103,7 @@ trades_dir = "data/trades"
 since = "2026-11-16"
 # New York time of the weekday sync timer: after the session, early closes included.
 start = "16:30"
+# The session copies each record it writes within seconds, from a background thread.
+flush_seconds = 2
+retry_max_seconds = 300
+stop_timeout_seconds = 20

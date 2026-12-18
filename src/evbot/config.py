@@ -120,6 +120,9 @@ class EarningsConfig:
 class SyncConfig:
     since: str  # ISO date: the first day of records copied to the database
     start: str  # HH:MM New York: when the installer's timer runs the sync on weekdays
+    flush_seconds: float  # the session copies its writes once none came for this long
+    retry_max_seconds: float  # a failed copy is retried after a delay doubling up to this
+    stop_timeout_seconds: float  # at the session's end, the last copy gets at most this
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,14 +1,18 @@
-from dataclasses import dataclass, field
+import logging
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 
 import pytest
 
 from evbot.adapters.jsonl_trade_repository import JsonlTradeRepository
-from evbot.adapters.replica_sync import copy_files
+from evbot.adapters.replica_sync import ReplicaWorker, copy_files
 from evbot.domain.records import RecordFile
 from evbot.ports.errors import RepositoryError
-from tests.adapters.test_jsonl_record_files import SINCE, save_a_day
+from tests.adapters.test_jsonl_record_files import SESSION, SINCE, save_a_day
 
 
 @dataclass
@@ -60,3 +64,158 @@ def test_the_first_failure_stops_the_copy_and_names_its_file(tmp_path: Path) -> 
         copy_files(repo, replica, date(2026, 11, 16))  # type: ignore[arg-type]
 
     assert "trades/sessions.jsonl" not in replica.saved  # it comes after the position
+
+
+# The session's background copy
+
+
+@dataclass
+class FakeLock:
+    held_elsewhere: bool = False
+    taken: int = 0
+
+    def acquire(self) -> bool:
+        if self.held_elsewhere:
+            return False
+        self.taken += 1
+        return True
+
+    def release(self) -> None:
+        pass
+
+
+@dataclass
+class Opener:
+    """Hands out the replica; fails while failures last; counts copies (synced_files calls)."""
+
+    replica: FakeReplica = field(default_factory=FakeReplica)
+    failures: int = 0
+    opened: int = 0
+
+    def __call__(self) -> FakeReplica:
+        if self.failures:
+            self.failures -= 1
+            raise RepositoryError("connection refused")
+        self.opened += 1
+        return self.replica
+
+
+def closable(replica: FakeReplica) -> FakeReplica:
+    replica.close = lambda: None  # type: ignore[attr-defined]
+    return replica
+
+
+def worker(
+    repo: JsonlTradeRepository, opener: Opener, lock: FakeLock | None = None
+) -> ReplicaWorker:
+    closable(opener.replica)
+    return ReplicaWorker(
+        opener,  # type: ignore[arg-type]
+        repo,
+        SINCE,
+        lock or FakeLock(),
+        flush_seconds=0.01,
+        retry_max_seconds=0.05,
+    )
+
+
+def eventually(condition: Callable[[], bool], seconds: float = 3.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.005)
+    return condition()
+
+
+def test_the_first_copy_takes_every_file_the_database_lacks(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    opener = Opener()
+    copier = worker(local(tmp_path), opener)
+
+    with caplog.at_level(logging.INFO):
+        assert copier.flush()
+
+    assert len(opener.replica.saved) == 7
+    assert "synced 7 files in " in caplog.text and "(full: 0 unchanged)" in caplog.text
+
+
+def test_after_the_first_copy_only_the_notified_files_are_copied(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    repo, opener = local(tmp_path), Opener()
+    copier = worker(repo, opener)
+    copier.flush()
+    repo.save_session(replace(SESSION, errors=3))
+
+    copier.notify("trades/sessions.jsonl")
+    with caplog.at_level(logging.INFO):
+        assert copier.flush()
+
+    assert opener.replica.saved[-1] == "trades/sessions.jsonl" and len(opener.replica.saved) == 8
+    assert "synced 1 files in " in caplog.text and "full" not in caplog.records[-1].getMessage()
+
+
+def test_a_failed_copy_warns_and_the_next_one_copies_everything(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    opener = Opener(failures=1)
+    copier = worker(local(tmp_path), opener)
+
+    with caplog.at_level(logging.WARNING):
+        assert not copier.flush()
+    assert copier.flush()
+
+    assert "copy to the database failed, retrying: connection refused" in caplog.text
+    assert len(opener.replica.saved) == 7
+
+
+def test_a_copy_waits_while_another_sync_holds_the_lock(tmp_path: Path) -> None:
+    lock, opener = FakeLock(held_elsewhere=True), Opener()
+    copier = worker(local(tmp_path), opener, lock)
+
+    assert not copier.flush()
+    lock.held_elsewhere = False
+    assert copier.flush()
+
+    assert opener.opened == 1 and len(opener.replica.saved) == 7
+
+
+def test_the_thread_copies_a_burst_of_writes_at_once_and_stop_copies_the_rest(
+    tmp_path: Path,
+) -> None:
+    file_lock = threading.Lock()
+    copier_box: list[ReplicaWorker] = []
+    repo = JsonlTradeRepository(
+        tmp_path / "signals",
+        tmp_path / "trades",
+        on_write=lambda name: copier_box[0].notify(name),
+        file_lock=file_lock,
+    )
+    opener = Opener()
+    copier = worker(JsonlTradeRepository(tmp_path / "signals", tmp_path / "trades"), opener)
+    copier_box.append(copier)
+    copier.start()
+    assert eventually(lambda: opener.opened == 1)  # the startup copy (nothing yet)
+
+    save_a_day(repo)  # seven writes in a burst
+    assert eventually(lambda: len(opener.replica.saved) == 7)
+    repo.save_session(replace(SESSION, errors=1))
+    copier.stop(timeout=3)
+
+    assert opener.replica.saved.count("trades/sessions.jsonl") == 2
+
+
+def test_a_database_that_never_answers_never_stops_the_session(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    opener = Opener(failures=10_000)
+    copier = worker(local(tmp_path), opener)
+
+    with caplog.at_level(logging.WARNING):
+        copier.start()
+        assert eventually(lambda: "copy to the database failed" in caplog.text)
+        copier.stop(timeout=3)
+
+    assert opener.replica.saved == []

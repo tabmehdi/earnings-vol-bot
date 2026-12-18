@@ -614,3 +614,53 @@ def test_a_session_without_an_earnings_key_says_so_and_still_runs(
 
     assert bot.runs == 1
     assert "no earnings calendar key (EARNINGSAPI_KEY, FINNHUB_API_KEY)" in session_log(tmp_path)
+
+
+# The session's background copy to the database
+
+
+class StubWorker:
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+    def start(self) -> None:
+        self.events.append("start")
+
+    def notify(self, name: str) -> None:
+        self.events.append(f"notify {name}")
+
+    def stop(self, timeout: float) -> None:
+        self.events.append("stop")
+
+
+def test_with_a_database_the_session_copies_its_writes_and_stops_the_copy_last(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    stub = StubWorker()
+    built: list[str] = []
+
+    def build(config: object, url: str, file_lock: object) -> StubWorker:
+        built.append(url)
+        return stub
+
+    monkeypatch.setattr(main_live, "build_replica_worker", build)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://db.test/evbot")
+
+    run_session_command(monkeypatch, tmp_path, StubBot())
+
+    assert built == ["postgresql://db.test/evbot"]
+    assert stub.events == ["start", "notify trades/sessions.jsonl", "stop"]
+
+
+def test_without_a_database_the_session_has_no_background_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def build(*_: object) -> StubWorker:
+        raise AssertionError("no worker without DATABASE_URL")
+
+    monkeypatch.setattr(main_live, "build_replica_worker", build)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    run_session_command(monkeypatch, tmp_path, StubBot())
+
+    assert session_lines(tmp_path)[0]["status"] == "finished"

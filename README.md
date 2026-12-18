@@ -18,7 +18,7 @@
 ## What it does
 Options tend to get expensive right before earnings, because the market prices in a big move. Once the report is out, that implied volatility usually drops quickly, and a long calendar spread (selling the near expiry and buying a later one) is one way to profit from the drop.
 
-Every trading day the bot pulls the earnings calendar, scores each stock on volume, implied vs realized volatility and the shape of the term structure, and opens a calendar on the best candidates about 15 minutes before the close. It closes them 15 minutes into the next session, after the report. Fills are simulated at a price model based on the live bid-ask spread, plus commissions. Every decision is logged to local files, copied to Postgres in the evening and backed up once a week.
+Every trading day the bot pulls the earnings calendar, scores each stock on volume, implied vs realized volatility and the shape of the term structure, and opens a calendar on the best candidates about 15 minutes before the close. It closes them 15 minutes into the next session, after the report. Fills are simulated at a price model based on the live bid-ask spread, plus commissions. Every decision is logged to local files, copied to Postgres within seconds and backed up once a week.
 
 ```mermaid
 flowchart LR
@@ -31,9 +31,9 @@ flowchart LR
 ```
 
 ## Highlights
-- About 670 unit tests, 19 more that run against a real Postgres in CI, and 6 integration tests against the live APIs.
+- About 720 unit tests, 19 more that run against a real Postgres in CI, and 7 integration tests against the live APIs.
 - mypy in strict mode and ruff on every commit, plus 3 import-linter contracts that fail the build if a layer imports something it shouldn't.
-- Running unattended on a Google Cloud e2-micro since November. One systemd timer runs the trading day (exits, scan, entries), and separate timers run the Postgres sync and the weekly backup.
+- Running unattended on a Google Cloud e2-micro since November. One systemd timer runs the trading day (exits, scan, entries), and separate timers run a 15-minute safety sync to Postgres, the end-of-day quote audit and the weekly backup.
 - Recovers from crashes mid-session. A fill is final once its position file is written (an atomic replace), and a restarted session never opens or closes the same position twice.
 - Weekly backups to Cloud Storage: a `pg_dump` of the database and a mirror of the option-chain snapshots. The restore procedure is tested end to end on a migrated test database.
 - The fakes used in unit tests run through the same contract tests as the real adapters, so they stay consistent with each other.
@@ -61,7 +61,7 @@ flowchart LR
 I used a ports and adapters architecture. The domain and strategy code is plain Python with no I/O, the app services only depend on interfaces, and everything that touches the network or the disk lives in `adapters/`. Even the current time comes in through a `Clock` interface. This means the backtester I'm building later can run the same `TradingBot` against historical quotes and a simulated clock, instead of a second copy of the strategy. The arrows show which part depends on which, and import-linter enforces that direction in CI.
 
 ## Design choices
-- **Local files are the source of truth, and Postgres is a replica.** The bot never reads the database, so a Supabase outage has no effect on trading. A separate job syncs each file in one transaction together with its checksum, and the next run catches up if one fails.
+- **Local files are the source of truth, and Postgres is a replica.** The bot never reads the database, so a Supabase outage has no effect on trading. A background thread in the session copies each file it writes within seconds, in one transaction together with its checksum; a sync job every 15 minutes catches anything missed, and both pick up whatever a failed copy left behind.
 - **Fills are simulated, from live quotes.** I'm testing the strategy, not order execution, so the bot no longer sends orders. Each leg fills at its mid plus or minus a share (alpha) of its half-spread: 0.55 for tight quotes, 0.65 for medium, 0.75 for wide ones. A calendar gets a 0.8 package discount on that cost, and every leg pays 0.65 per contract in commission. The table is versioned, and every position records which version priced it, so results can be recomputed later at any alpha from the stored quotes. The earlier Alpaca paper fills stay in the records under their own tag.
 - **Quotes are checked before they price a fill.** A stale quote, no bid on the leg being sold, no ask on the leg being bought, or a close whose natural price is under 10% of its mid (a real paper exit once saw 0.01 against a mid of 0.67) is fetched again a minute later. An entry that never gets a good quote is skipped. An exit keeps retrying until 5 minutes before the close. If the short leg expires that day, it is valued at its intrinsic price and the long leg is sold at its last good quote.
 - **A calendar with no value left closes for a debit.** When both legs end up deep in the money, the model price of the close can be negative, and the position is closed anyway rather than held for a credit that will never come.

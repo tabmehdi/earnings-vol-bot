@@ -92,19 +92,15 @@ class Scanner:
     rates: RiskFreeRateProvider | None = None
 
     def find_reports(self) -> ScanUniverse:
-        """Today's and next session's reports; every one is saved, selected or not."""
+        """Today's and next session's reports, from the earnings calendar."""
         today = self.clock.now().date()
         next_session = self.trading_calendar.next_session(today)
-        universe = ScanUniverse(
+        return ScanUniverse(
             today,
             next_session,
             self.earnings.events_on(today),
             self.earnings.events_on(next_session),
         )
-        self.repository.save_earnings(
-            today, (*universe.today_events, *universe.next_session_events)
-        )
-        return universe
 
     def universe_for(self, tickers: Sequence[str]) -> ScanUniverse:
         """Scans chosen tickers as if they report before the open next session."""
@@ -163,6 +159,11 @@ class Scanner:
             risk_free_rate=rate,
             rate_source=source,
         )
+        if kind is ScanKind.SCHEDULED:
+            # The day's universe as the scheduled scan used it, every report, selected or not.
+            self.repository.save_earnings(
+                universe.today, (*universe.today_events, *universe.next_session_events)
+            )
         self.repository.save_scan(record)
         return record
 

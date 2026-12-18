@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 from evbot.app.paper_account import PaperAccount, leg_prices
-from evbot.app.scanner import Scanner, SpreadLock, spread_locks
+from evbot.app.scanner import Scanner, ScanUniverse, SpreadLock, spread_locks
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.domain.events import EarningsEvent
 from evbot.domain.market_time import NEW_YORK
@@ -37,6 +37,8 @@ class SessionSettings:
     recheck_count: int
     recheck_gap_seconds: float
     quote_retry_seconds: float  # a quote that cannot price a fill is fetched again this often
+    earnings_retry_minutes: float  # a failed earnings calendar is fetched again this often
+    earnings_refresh_minutes_before_close: int  # the calendar is fetched once more then
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,10 +48,17 @@ class TradingBot:
     model's price, from quotes the quote check accepts.
 
     A quote that cannot price a fill is fetched again every quote_retry_seconds: an entry
-    until the entry cutoff (close - 5), then it is skipped; an exit until the scan, and again
-    after the entries until close - 5. On the front's expiry day a position still open then is
-    closed with the front at its intrinsic value and the back at its last good quote of the
-    day; otherwise it stays open (ERROR) and the next session tries again.
+    until the entry cutoff (close - 5), then it is skipped; an exit until close - 45 (the
+    calendar refresh), and again after the entries until close - 5. On the front's expiry day
+    a position still open then is closed with the front at its intrinsic value and the back at
+    its last good quote of the day; otherwise it stays open (ERROR) and the next session tries
+    again.
+
+    The earnings calendar is fetched at the session start and again at close - 45 (it may
+    have changed); the scan uses the later list if that fetch worked, else the earlier one. A
+    failed fetch is retried every earnings_retry_minutes, and once more at the scan. With no
+    calendar at all, the day has no scan and no entries (ERROR) and the exits go on: a
+    calendar outage never stops the session.
 
     Every time comes from that day's calendar, so early closes move the whole day earlier.
     Running it again on the same day (after a crash and a restart) resumes without
@@ -88,7 +97,11 @@ class TradingBot:
         scan_at = closes - timedelta(minutes=s.scan_minutes_before_close)
         entry_at = closes - timedelta(minutes=s.entry_minutes_before_close)
         cutoff = closes - timedelta(minutes=s.entry_cutoff_minutes_before_close)
+        refresh_at = closes - timedelta(minutes=s.earnings_refresh_minutes_before_close)
 
+        # A session restarted after the scan reuses it, and needs no calendar.
+        record = self._saved_scan(today)
+        reports = None if record else self._reports("at the session start")
         last_good: LastGood = {}
         self._wait_until(opens + timedelta(minutes=s.exit_minutes_after_open))
         if self.clock.now() < scan_at:
@@ -98,13 +111,23 @@ class TradingBot:
             self._mark(self._previous_scan(today), MarkPurpose.EXIT_MARK)
             if left:
                 self._wait_until(first_round + timedelta(seconds=s.quote_retry_seconds))
-                self._exit_due_positions(scan_at, last_good)
+                self._exit_due_positions(refresh_at, last_good)
+        if record is None:
+            reports = self._retry_reports(reports, refresh_at)
+            self._wait_until(refresh_at)
+            reports = self._reports("at the refresh") or reports
         self._wait_until(scan_at)
         if self.clock.now() < cutoff:
-            record = self._todays_scan(today)
-            self._wait_until(entry_at)
-            self._enter(record, cutoff)
-            self._mark(record, MarkPurpose.ENTRY_MARK)
+            if record is None:
+                reports = reports or self._reports("at the scan")
+                if reports is None:
+                    logger.error("no earnings calendar today: no scan and no entries")
+                else:
+                    record = self.scanner.run(reports, ScanKind.SCHEDULED)
+            if record is not None:
+                self._wait_until(entry_at)
+                self._enter(record, cutoff)
+                self._mark(record, MarkPurpose.ENTRY_MARK)
         else:
             logger.warning("session reached the entry cutoff %s; no entries today", cutoff)
         left = self._exit_due_positions(cutoff, last_good)
@@ -274,12 +297,29 @@ class TradingBot:
 
     # Entries
 
-    def _todays_scan(self, today: date) -> ScanRecord:
+    def _saved_scan(self, today: date) -> ScanRecord | None:
         done = [s for s in self.repository.scans_on(today) if s.kind is ScanKind.SCHEDULED]
-        if done:
-            logger.info("using today's scan from %s", done[-1].started_at)
-            return done[-1]
-        return self.scanner.run(self.scanner.find_reports(), ScanKind.SCHEDULED)
+        if not done:
+            return None
+        logger.info("using today's scan from %s", done[-1].started_at)
+        return done[-1]
+
+    def _reports(self, when: str) -> ScanUniverse | None:
+        """Today's and next session's reports, or None (logged) when no calendar answers."""
+        try:
+            return self.scanner.find_reports()
+        except PortError as error:
+            logger.warning("earnings calendar %s failed: %s", when, error)
+            return None
+
+    def _retry_reports(self, reports: ScanUniverse | None, until: datetime) -> ScanUniverse | None:
+        while reports is None:
+            next_try = self.clock.now() + timedelta(minutes=self.settings.earnings_retry_minutes)
+            if next_try >= until:
+                break
+            self._wait_until(next_try)
+            reports = self._reports("retry")
+        return reports
 
     def _enter(self, record: ScanRecord, cutoff: datetime) -> None:
         held = {p.symbol for p in self.repository.open_positions()}

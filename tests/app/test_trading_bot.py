@@ -19,7 +19,7 @@ from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.snapshots import ChainSnapshot, DataFeeds
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position
-from evbot.ports.errors import MarketDataError
+from evbot.ports.errors import EarningsCalendarError, MarketDataError
 from evbot.strategy.risk import RiskManager
 from evbot.strategy.sizing import FixedRiskSizer
 from tests.fakes.ports import (
@@ -73,6 +73,8 @@ SETTINGS = SessionSettings(
     recheck_count=2,
     recheck_gap_seconds=60,
     quote_retry_seconds=60,
+    earnings_retry_minutes=30,
+    earnings_refresh_minutes_before_close=45,
 )
 SIZER = FixedRiskSizer(max_risk_per_trade_pct=0.02, max_contracts=10)
 RISK = RiskManager(
@@ -935,3 +937,113 @@ def test_a_session_started_after_the_scan_time_takes_no_exit_marks() -> None:
     h.bot.run_session()
 
     assert marks_of(h, MarkPurpose.EXIT_MARK) == []
+
+
+# The earnings calendar: fetched at the start, refreshed at close - 45, never fatal
+
+
+@dataclass
+class FlakyEarnings:
+    """AAPL's report, served from a scripted moment; fails while failing(now) is true."""
+
+    clock: AdvancingClock
+    events: tuple[EarningsEvent, ...] = (AAPL,)
+    failing: Any = None  # a callable of the time, or None
+    later: tuple[EarningsEvent, ...] | None = None  # served from later_from on
+    later_from: datetime | None = None
+    asked: list[datetime] = field(default_factory=list)
+
+    def events_on(self, day: date) -> tuple[EarningsEvent, ...]:
+        now = self.clock.now()
+        self.asked.append(now)
+        if self.failing is not None and self.failing(now):
+            raise EarningsCalendarError("Finnhub: ReadTimeout calling https://finnhub.test")
+        late = self.later is not None and self.later_from is not None and now >= self.later_from
+        events = self.later if late and self.later is not None else self.events
+        return tuple(e for e in events if e.report_date == day)
+
+
+def with_earnings(h: Harness, earnings: FlakyEarnings) -> Harness:
+    h.bot = replace(h.bot, scanner=replace(h.bot.scanner, earnings=earnings))
+    return h
+
+
+def test_the_calendar_is_fetched_at_the_start_and_at_close_minus_45_only() -> None:
+    h = harness()
+    earnings = FlakyEarnings(h.clock)
+    with_earnings(h, earnings)
+
+    h.bot.run_session()
+
+    assert earnings.asked == [THU_MORNING, THU_MORNING, at(THU, 15, 15), at(THU, 15, 15)]
+    assert len(entries(h)) == 1
+
+
+def test_the_scan_uses_the_refreshed_list_and_saves_it() -> None:
+    # At 15:15 AAPL is gone from the calendar (a moved report): no candidate, and the saved
+    # list is that one.
+    h = harness()
+    with_earnings(h, FlakyEarnings(h.clock, later=(), later_from=at(THU, 15, 15)))
+
+    h.bot.run_session()
+
+    assert h.repository.scans[0].signals == ()
+    assert h.repository.earnings == [(THU, ())]
+
+
+def test_a_failed_refresh_keeps_the_mornings_list() -> None:
+    h = harness()
+    with_earnings(h, FlakyEarnings(h.clock, failing=lambda now: now >= at(THU, 15, 15)))
+
+    h.bot.run_session()
+
+    assert len(entries(h)) == 1
+    assert h.repository.earnings == [(THU, (AAPL,))]
+
+
+def test_a_failed_morning_fetch_is_retried_every_30_minutes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    h = harness()
+    earnings = FlakyEarnings(h.clock, failing=lambda now: now < at(THU, 10))
+    with_earnings(h, earnings)
+
+    with caplog.at_level(logging.WARNING):
+        h.bot.run_session()
+
+    # 9:00 fails; after the 9:45 exits, 10:15 works; then the 15:15 refresh.
+    assert sorted(set(earnings.asked)) == [THU_MORNING, at(THU, 10, 15), at(THU, 15, 15)]
+    assert len(entries(h)) == 1
+    assert "earnings calendar at the session start failed: Finnhub: ReadTimeout" in caplog.text
+
+
+def test_no_calendar_all_day_means_no_scan_but_the_exits_still_run(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = AdvancingClock(THU_MORNING)
+    repository = InMemoryTradeRepository()
+    repository.save_position(held_position())
+    market = ScriptedQuotes(clock, [(THU_MORNING, GOOD)])
+    h = harness(market=market, repository=repository, clock=clock)
+    earnings = FlakyEarnings(clock, failing=lambda now: True)
+    with_earnings(h, earnings)
+
+    with caplog.at_level(logging.ERROR):
+        h.bot.run_session()  # returns: no exception, so systemd has nothing to restart
+
+    assert h.repository.scans == [] and h.repository.earnings == []
+    assert closed(h).exit is not None
+    assert "no earnings calendar today: no scan and no entries" in caplog.text
+    assert len(earnings.asked) <= 2 * 16  # the start, half-hourly retries, refresh, scan
+
+
+def test_a_session_restarted_after_the_scan_asks_no_calendar() -> None:
+    h = harness()
+    h.bot.run_session()
+    earnings = FlakyEarnings(h.clock)
+    with_earnings(h, earnings)
+    h.clock.moment = at(THU, 15, 50)
+
+    h.bot.run_session()
+
+    assert earnings.asked == []

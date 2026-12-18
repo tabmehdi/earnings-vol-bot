@@ -223,6 +223,8 @@ def session_settings(config: StrategyConfig) -> SessionSettings:
         recheck_count=schedule.recheck_count,
         recheck_gap_seconds=schedule.recheck_gap_seconds,
         quote_retry_seconds=config.fills.quote_retry_seconds,
+        earnings_retry_minutes=config.earnings.retry_minutes,
+        earnings_refresh_minutes_before_close=config.earnings.refresh_minutes_before_close,
     )
 
 

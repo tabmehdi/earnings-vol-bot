@@ -30,6 +30,14 @@ def test_default_config_loads_the_fill_model(monkeypatch: pytest.MonkeyPatch) ->
     assert fills.starting_equity == 100_000
 
 
+def test_default_config_loads_the_earnings_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+
+    earnings = load_config().earnings
+
+    assert (earnings.retry_minutes, earnings.refresh_minutes_before_close) == (30, 45)
+
+
 def test_misspelled_key_is_rejected(tmp_path: Path) -> None:
     text = DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")
     path = tmp_path / "strategy.toml"

@@ -83,6 +83,13 @@ bad_quote_ratio = 0.10
 # at intrinsic and the back at its last good quote, else left open for the next session.
 quote_retry_seconds = 60
 
+[earnings]
+# The session fetches the calendar at its start and once more at close - 45 (the scan uses
+# that list if it came, else the first); a failed fetch is retried this often, and once more
+# at the scan. EarningsAPI's free tier allows 600 calls in 30 days: a normal day makes 4.
+retry_minutes = 30
+refresh_minutes_before_close = 45
+
 [storage]
 snapshot_dir = "data/snapshots"
 signals_dir = "data/signals"

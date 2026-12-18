@@ -110,6 +110,12 @@ class FillsConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class EarningsConfig:
+    retry_minutes: float
+    refresh_minutes_before_close: int
+
+
+@dataclass(frozen=True, slots=True)
 class SyncConfig:
     since: str  # ISO date: the first day of records copied to the database
     start: str  # HH:MM New York: when the installer's timer runs the sync on weekdays
@@ -127,6 +133,7 @@ class StrategyConfig:
     execution: ExecutionConfig
     risk: RiskConfig
     fills: FillsConfig
+    earnings: EarningsConfig
     sync: SyncConfig
 
 
@@ -150,5 +157,6 @@ def load_config(path: Path | None = None) -> StrategyConfig:
         execution=ExecutionConfig(**raw["execution"]),
         risk=RiskConfig(**raw["risk"]),
         fills=FillsConfig(**raw["fills"]),
+        earnings=EarningsConfig(**raw["earnings"]),
         sync=SyncConfig(**raw["sync"]),
     )

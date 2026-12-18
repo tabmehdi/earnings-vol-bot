@@ -447,19 +447,29 @@ def test_every_signal_gets_its_own_id_and_its_chain_time() -> None:
     assert by_symbol["NOPE"].chain_as_of is None  # a data failure has no chain
 
 
-def test_the_full_earnings_list_is_saved_when_reports_are_found() -> None:
+def test_the_scheduled_scan_saves_the_full_earnings_list_it_used() -> None:
     events = (
         event("FRI_AMC", FRIDAY, ReportTiming.AMC),
         event("MON_BMO", MONDAY, ReportTiming.BMO),
         event("MON_AMC", MONDAY, ReportTiming.AMC),  # not selected, still saved
     )
     scanner, _, repository = scanner_for(events, now=FRIDAY_AFTERNOON)
+    universe = scanner.find_reports()
+    assert repository.earnings == []  # fetching saves nothing
 
-    scanner.find_reports()
+    scanner.run(universe, ScanKind.SCHEDULED)
 
     ((seen_on, saved),) = repository.earnings
     assert seen_on == FRIDAY
     assert set(saved) == set(events)
+
+
+def test_a_preview_scan_saves_no_earnings_list() -> None:
+    scanner, _, repository = scanner_for((event("FRI_AMC", FRIDAY, ReportTiming.AMC),))
+
+    scanner.run(scanner.find_reports(), ScanKind.PREVIEW)
+
+    assert repository.earnings == []
 
 
 # Codes and numbers on what a scan records

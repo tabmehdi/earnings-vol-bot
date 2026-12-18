@@ -1,7 +1,8 @@
 import hashlib
 import json
 import os
-from collections.abc import Callable, Iterator, Sequence
+import threading
+from collections.abc import Callable, Collection, Iterator, Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -53,20 +54,25 @@ class JsonlTradeRepository:
     per-leg liquidity) so scripts do not need to rebuild domain objects.
     """
 
-    def __init__(self, root: Path, trades_root: Path | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        trades_root: Path | None = None,
+        on_write: Callable[[str], None] | None = None,
+        file_lock: "threading.Lock | None" = None,
+    ) -> None:
+        """on_write gets each written file's sync name, after the write. file_lock, shared by
+        every repository of a process, keeps a sync from reading a file while it is written."""
         self._root = root
         self._trades = trades_root if trades_root is not None else root / "trades"
+        self._on_write = on_write
+        self._file_lock = file_lock or threading.Lock()
 
     def save_order(self, ticket: OrderTicket) -> None:
         """The Alpaca-era order log's format; the session writes no orders since ADR 0009."""
         day = ticket.submitted_at.astimezone(NEW_YORK).date()
         path = self._trades / "orders" / f"date={day.isoformat()}.jsonl"
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as log:
-                log.write(json.dumps(_order_fields(ticket)) + "\n")
-        except OSError as error:
-            raise RepositoryError(f"cannot write {path}: {error!r}") from error
+        self._append(path, [_order_fields(ticket)])
 
     def orders_on(self, day: date) -> tuple[OrderTicket, ...]:
         path = self._trades / "orders" / f"date={day.isoformat()}.jsonl"
@@ -82,7 +88,7 @@ class JsonlTradeRepository:
             {"report_date": e.report_date.isoformat(), "symbol": e.symbol, "timing": e.timing.value}
             for e in events
         ]
-        self._replace_lines(self._root / "earnings" / f"seen={seen_on.isoformat()}.jsonl", rows)
+        self._replace(self._root / "earnings" / f"seen={seen_on.isoformat()}.jsonl", _lines(rows))
 
     def save_calendar_prints(
         self, day: date, symbols: Sequence[str], prints: Sequence[CalendarPrint]
@@ -116,7 +122,7 @@ class JsonlTradeRepository:
             }
             for p in prints
         ]
-        self._replace_lines(path, [*kept, *rows])
+        self._replace(path, _lines([*kept, *rows]))
 
     def save_marks(self, marks: Sequence[LegMark]) -> None:
         by_day: dict[date, list[LegMark]] = {}
@@ -124,12 +130,7 @@ class JsonlTradeRepository:
             by_day.setdefault(mark.taken_at.astimezone(NEW_YORK).date(), []).append(mark)
         for day, day_marks in by_day.items():
             path = self._trades / "marks" / f"date={day.isoformat()}.jsonl"
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with path.open("a", encoding="utf-8") as log:
-                    log.writelines(json.dumps(_mark_fields(mark)) + "\n" for mark in day_marks)
-            except OSError as error:
-                raise RepositoryError(f"cannot write {path}: {error!r}") from error
+            self._append(path, [_mark_fields(mark) for mark in day_marks])
 
     def save_session(self, record: SessionRecord) -> None:
         row = {
@@ -144,24 +145,42 @@ class JsonlTradeRepository:
             "fills": record.fills,
             "errors": record.errors,
         }
-        path = self._trades / "sessions.jsonl"
+        self._append(self._trades / "sessions.jsonl", [row])
+
+    # Every write goes through these two, so each one is locked and reported once.
+
+    def _append(self, path: Path, rows: Sequence[dict[str, Any]]) -> None:
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as log:
-                log.write(json.dumps(row) + "\n")
+            with self._file_lock:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("a", encoding="utf-8") as log:
+                    log.write(_lines(rows))
         except OSError as error:
             raise RepositoryError(f"cannot write {path}: {error!r}") from error
+        self._written(path)
 
-    @staticmethod
-    def _replace_lines(path: Path, rows: Sequence[dict[str, Any]]) -> None:
-        """The whole file at once, so a re-run of the same day replaces it."""
+    def _replace(self, path: Path, text: str) -> None:
+        """The whole file at once (a re-run of the same day replaces it); a crash never leaves
+        half a file."""
         temporary = path.with_suffix(".tmp")
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temporary.write_text("".join(json.dumps(row) + "\n" for row in rows), "utf-8")
-            os.replace(temporary, path)
+            with self._file_lock:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary.write_text(text, encoding="utf-8")
+                os.replace(temporary, path)
         except OSError as error:
             raise RepositoryError(f"cannot write {path}: {error!r}") from error
+        self._written(path)
+
+    def _written(self, path: Path) -> None:
+        if self._on_write is not None:
+            self._on_write(self._record_name(path))
+
+    def _record_name(self, path: Path) -> str:
+        """The name the database sync knows the file by."""
+        if path.is_relative_to(self._trades):
+            return f"trades/{path.relative_to(self._trades).as_posix()}"
+        return f"signals/{path.relative_to(self._root).as_posix()}"
 
     def save_position(self, position: Position) -> None:
         if not position.position_id:
@@ -169,13 +188,7 @@ class JsonlTradeRepository:
         # ':' marks a split position's id but is not allowed in Windows file names.
         name = position.position_id.replace(":", "_")
         path = self._trades / "positions" / f"{name}.json"
-        temporary = path.with_suffix(".tmp")
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temporary.write_text(json.dumps(_position_fields(position)), encoding="utf-8")
-            os.replace(temporary, path)  # atomic: a crash never leaves half a file
-        except OSError as error:
-            raise RepositoryError(f"cannot write {path}: {error!r}") from error
+        self._replace(path, json.dumps(_position_fields(position)))
 
     def all_positions(self) -> tuple[Position, ...]:
         folder = self._trades / "positions"
@@ -193,12 +206,7 @@ class JsonlTradeRepository:
     def save_scan(self, scan: ScanRecord) -> None:
         started = scan.started_at.astimezone(NEW_YORK)
         path = self._root / f"date={started:%Y-%m-%d}" / f"{scan.kind.value}_{started:%H%M%S}.jsonl"
-        lines = [self._scan_line(scan), *(self._signal_line(s) for s in scan.signals)]
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
-        except OSError as error:
-            raise RepositoryError(f"cannot write {path}: {error!r}") from error
+        self._replace(path, _lines([self._scan_line(scan), *map(self._signal_line, scan.signals)]))
 
     def scans_on(self, day: date) -> tuple[ScanRecord, ...]:
         folder = self._root / f"date={day.isoformat()}"
@@ -208,42 +216,64 @@ class JsonlTradeRepository:
             raise RepositoryError(f"cannot read scans for {day}: {error!r}") from error
         return tuple(sorted(scans, key=lambda scan: scan.started_at))
 
-    def record_files(self, since: date) -> Iterator[RecordFile]:
-        """Every record file from since on, parsed one at a time, in the order their database
-        rows depend on: reports before the scans that point to them, scans before the positions
-        that point to their signals. Positions carry no day, so all of them come, and so does
-        any older scan file holding a signal a position points to."""
+    def record_files(
+        self, since: date, names: Collection[str] | None = None
+    ) -> Iterator[RecordFile]:
+        """Every record file from since on (only those named, with names), parsed one at a
+        time, in the order their database rows depend on: reports before the scans that point
+        to them, scans before the positions that point to their signals. Positions carry no
+        day, so all of them come, and so does any older scan file holding a signal a position
+        points to. A file not named is never read."""
+
+        def wanted(path: Path) -> bool:
+            return names is None or self._record_name(path) in names
+
         for path in _dated(self._root / "earnings", "seen=", since):
-            yield self._parsed(path, _earnings_list)
+            if wanted(path):
+                yield self._parsed(path, _earnings_list)
         position_signals = {p.entry_signal_id for p in self.all_positions() if p.entry_signal_id}
         for folder in _dated(self._root, "date=", date.min, suffix=""):
             # By the New York time in the name, so the 15:25 scan comes before its re-checks.
             for path in sorted(folder.glob("*.jsonl"), key=lambda p: p.stem.rsplit("_", 1)[-1]):
-                if _file_day(folder) >= since or _mentions_any(path, position_signals):
+                if not wanted(path):
+                    continue
+                if _file_day(folder) >= since or self._mentions_any(path, position_signals):
                     yield self._parsed(path, lambda _, text: self._scan_from(text))
         for path in _dated(self._trades / "orders", "date=", since):
-            yield self._parsed(path, lambda path, text: OrderLog(_file_day(path), _tickets(text)))
+            if wanted(path):
+                yield self._parsed(path, lambda p, text: OrderLog(_file_day(p), _tickets(text)))
         for path in sorted((self._trades / "positions").glob("*.json")):
-            yield self._parsed(path, lambda _, text: _position(json.loads(text)))
+            if wanted(path):
+                yield self._parsed(path, lambda _, text: _position(json.loads(text)))
         for path in _dated(self._root / "calendar_prints", "date=", since):
-            yield self._parsed(path, _day_prints)
+            if wanted(path):
+                yield self._parsed(path, _day_prints)
         for path in _dated(self._trades / "marks", "date=", since):
-            yield self._parsed(path, _day_marks)
+            if wanted(path):
+                yield self._parsed(path, _day_marks)
         sessions = self._trades / "sessions.jsonl"
-        if sessions.exists():
+        if sessions.exists() and wanted(sessions):
             yield self._parsed(sessions, lambda _, text: _session_log(text, since))
 
     def _parsed(self, path: Path, parse: Callable[[Path, str], RecordContent]) -> RecordFile:
-        if path.is_relative_to(self._trades):
-            name = f"trades/{path.relative_to(self._trades).as_posix()}"
-        else:
-            name = f"signals/{path.relative_to(self._root).as_posix()}"
+        name = self._record_name(path)
         try:
-            raw = path.read_bytes()
+            with self._file_lock:
+                raw = path.read_bytes()
             content = parse(path, raw.decode("utf-8"))
         except (OSError, KeyError, TypeError, ValueError) as error:
             raise RepositoryError(f"cannot read {name}: {error!r}") from error
         return RecordFile(name, hashlib.sha256(raw).hexdigest(), content)
+
+    def _mentions_any(self, path: Path, texts: set[str]) -> bool:
+        if not texts:
+            return False
+        try:
+            with self._file_lock:
+                content = path.read_text(encoding="utf-8")
+        except (OSError, ValueError) as error:
+            raise RepositoryError(f"cannot read {path}: {error!r}") from error
+        return any(text in content for text in texts)
 
     def _read(self, path: Path) -> ScanRecord:
         return self._scan_from(path.read_text(encoding="utf-8"))
@@ -369,19 +399,13 @@ def _dated(folder: Path, prefix: str, since: date, suffix: str = ".jsonl") -> li
         raise RepositoryError(f"unexpected record name in {folder}: {error!r}") from error
 
 
-def _mentions_any(path: Path, texts: set[str]) -> bool:
-    if not texts:
-        return False
-    try:
-        content = path.read_text(encoding="utf-8")
-    except (OSError, ValueError) as error:
-        raise RepositoryError(f"cannot read {path}: {error!r}") from error
-    return any(text in content for text in texts)
-
-
 def _file_day(path: Path) -> date:
     """The day in a name like date=2026-11-19.jsonl or seen=2026-11-19.jsonl."""
     return date.fromisoformat(path.name.removesuffix(".jsonl").split("=", 1)[1])
+
+
+def _lines(rows: Sequence[dict[str, Any]]) -> str:
+    return "".join(json.dumps(row) + "\n" for row in rows)
 
 
 def _rows(text: str) -> list[dict[str, Any]]:

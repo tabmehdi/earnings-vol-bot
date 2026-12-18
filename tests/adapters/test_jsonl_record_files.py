@@ -184,3 +184,58 @@ def test_marks_are_logged_by_new_york_day_and_come_after_the_prints(tmp_path: Pa
         DayMarks(date(2026, 11, 19), (refused,)),
         DayMarks(date(2026, 11, 20), (exit_mark,)),
     ]
+
+
+# Every write is reported, so the session's background sync knows what to copy
+
+
+def test_every_write_reports_the_sync_name_of_its_file(tmp_path: Path) -> None:
+    written: list[str] = []
+    repo = JsonlTradeRepository(tmp_path / "signals", tmp_path / "trades", on_write=written.append)
+
+    save_a_day(repo)
+    repo.save_marks((LegMark(SCHEDULED_AT, MarkPurpose.ENTRY_MARK, SPREAD, None, None),))
+
+    assert written == [
+        "trades/sessions.jsonl",
+        "signals/calendar_prints/date=2026-11-19.jsonl",
+        "trades/positions/AAPL-2026-11-20.json",
+        "trades/orders/date=2026-11-19.jsonl",
+        "signals/date=2026-11-19/recheck_154500.jsonl",
+        "signals/date=2026-11-19/scheduled_152505.jsonl",
+        "signals/earnings/seen=2026-11-19.jsonl",
+        "trades/marks/date=2026-11-19.jsonl",
+    ]
+    assert {file.name for file in repo.record_files(SINCE)} == set(written)
+
+
+def test_a_write_that_fails_reports_nothing(tmp_path: Path) -> None:
+    written: list[str] = []
+    trades = tmp_path / "trades"
+    trades.mkdir()
+    (trades / "sessions.jsonl").mkdir()  # a folder where the file should be: the write fails
+    repo = JsonlTradeRepository(tmp_path / "signals", trades, on_write=written.append)
+
+    with pytest.raises(RepositoryError):
+        repo.save_session(SESSION)
+
+    assert written == []
+
+
+def test_only_the_named_files_are_read_still_in_dependency_order(tmp_path: Path) -> None:
+    repo = repository(tmp_path)
+    save_a_day(repo)
+    broken = tmp_path / "trades" / "marks" / "date=2026-11-19.jsonl"
+    broken.parent.mkdir(parents=True)
+    broken.write_text("not json", encoding="utf-8")  # never read: not named
+    names = {
+        "trades/positions/AAPL-2026-11-20.json",
+        "signals/date=2026-11-19/scheduled_152505.jsonl",
+    }
+
+    files = list(repo.record_files(SINCE, names))
+
+    assert [file.name for file in files] == [
+        "signals/date=2026-11-19/scheduled_152505.jsonl",
+        "trades/positions/AAPL-2026-11-20.json",
+    ]

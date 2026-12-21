@@ -92,9 +92,6 @@ min_rows = 1000                  # fewer valid rows: the file is refused (1,702 
 max_bad_row_share = 0.01         # more malformed rows than this: the file is refused
 max_copy_age_days = 4            # a failed download uses the newest saved copy up to this old
 reuse_minutes = 10               # a restarted session does not download a file this recent again
-earningsapi_url = "https://api.earningsapi.com/v2/calendar/earnings"   # first; EARNINGSAPI_KEY
-finnhub_url = "https://finnhub.io/api/v1/calendar/earnings"           # if it fails; FINNHUB_API_KEY
-requests_per_minute = 30         # each; EarningsAPI allows 60, Finnhub 60 on its free tiers
 retry_minutes = 60               # with no usable copy, try again this often, and at the scan
 refresh_minutes_before_close = 30
 

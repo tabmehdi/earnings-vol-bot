@@ -111,9 +111,6 @@ class FillsConfig:
 
 @dataclass(frozen=True, slots=True)
 class EarningsConfig:
-    earningsapi_url: str
-    finnhub_url: str
-    requests_per_minute: int
     url: str
     max_retries: int  # per download, after a timeout or a server error
     min_rows: int  # a file with fewer valid rows is refused

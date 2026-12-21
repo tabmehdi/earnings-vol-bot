@@ -9,7 +9,6 @@ import sys
 import threading
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from types import FrameType
@@ -20,17 +19,15 @@ from dotenv import load_dotenv
 from evbot.adapters.alpaca_market_data import AlpacaMarketData, occ_symbol
 from evbot.adapters.alpaca_option_trades import AlpacaOptionTradeHistory
 from evbot.adapters.alpaca_trading_calendar import AlpacaTradingCalendar
-from evbot.adapters.earningsapi_calendar import EarningsApiCalendar
-from evbot.adapters.finnhub_earnings_calendar import FinnhubEarningsCalendar
+from evbot.adapters.alphavantage_calendar import AlphaVantageCalendar, FileRules
 from evbot.adapters.fred_risk_free_rate import FredRiskFreeRate
-from evbot.adapters.http_client import JsonGetter, RequestsJsonHttpClient
+from evbot.adapters.http_client import JsonGetter, RequestsJsonHttpClient, TextGetter
 from evbot.adapters.jsonl_trade_repository import JsonlTradeRepository
 from evbot.adapters.market_clock import MarketClock
 from evbot.adapters.parquet_snapshot_store import ParquetSnapshotStore
 from evbot.adapters.postgres_replica import PostgresReplica
 from evbot.adapters.rate_limiter import TokenBucket
 from evbot.adapters.replica_sync import MIGRATIONS, ReplicaWorker, connect
-from evbot.app.earnings_sources import FallbackEarningsCalendar
 from evbot.app.paper_account import PaperAccount
 from evbot.app.quote_audit import (
     AuditReport,
@@ -140,29 +137,30 @@ def build_market_data(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class EarningsKeys:
-    earningsapi: str | None
-    finnhub: str | None
-
-
 def build_earnings(
-    config: StrategyConfig,
-    earningsapi_http: JsonGetter,
-    finnhub_http: JsonGetter,
-    keys: EarningsKeys,
-) -> FallbackEarningsCalendar:
-    """EarningsAPI first, Finnhub if it fails; a source without its key is left out."""
+    config: StrategyConfig, clock: MarketClock, http: TextGetter, api_key: str | None
+) -> AlphaVantageCalendar:
     earnings = config.earnings
-    sources: list[tuple[str, EarningsCalendar]] = []
-    if keys.earningsapi:
-        calendar = EarningsApiCalendar(earningsapi_http, earnings.earningsapi_url, keys.earningsapi)
-        sources.append(("EarningsAPI", calendar))
-    if keys.finnhub:
-        sources.append(
-            ("Finnhub", FinnhubEarningsCalendar(finnhub_http, earnings.finnhub_url, keys.finnhub))
-        )
-    return FallbackEarningsCalendar(tuple(sources))
+    return AlphaVantageCalendar(
+        http,
+        clock,
+        earnings.url,
+        api_key,
+        Path(config.storage.earnings_calendar_dir),
+        FileRules(earnings.min_rows, earnings.max_bad_row_share),
+        earnings.max_copy_age_days,
+        earnings.reuse_minutes,
+    )
+
+
+def build_earnings_http(
+    config: StrategyConfig, session: requests.Session
+) -> RequestsJsonHttpClient:
+    """Few retries: the free tier allows 25 calls a day."""
+    market = config.market_data
+    return RequestsJsonHttpClient(
+        session, market.timeout_seconds, config.earnings.max_retries, market.backoff_seconds
+    )
 
 
 def build_scanner(
@@ -555,15 +553,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     fred_key = os.environ.get("FRED_API_KEY")
     if not key_id or not secret_key:
         parser.error("set ALPACA_API_KEY and ALPACA_SECRET_KEY in the environment or .env")
-    keys = EarningsKeys(os.environ.get("EARNINGSAPI_KEY"), os.environ.get("FINNHUB_API_KEY"))
-    if args.command == "preview" and not tickers and not (keys.earningsapi or keys.finnhub):
-        parser.error("set EARNINGSAPI_KEY or FINNHUB_API_KEY (or scan --tickers)")
+    earnings_key = os.environ.get("ALPHAVANTAGE_API_KEY")
+    if args.command == "preview" and not tickers and not earnings_key:
+        parser.error("set ALPHAVANTAGE_API_KEY (or scan --tickers)")
 
     config = load_config()
     if args.command == "session":
-        _run_session(config, key_id, secret_key, fred_key, keys, os.environ.get("DATABASE_URL"))
+        database_url = os.environ.get("DATABASE_URL")
+        _run_session(config, key_id, secret_key, fred_key, earnings_key, database_url)
     else:
-        _run_preview(config, key_id, secret_key, fred_key, keys, tickers, args.limit)
+        _run_preview(config, key_id, secret_key, fred_key, earnings_key, tickers, args.limit)
 
 
 # The daily audit's windows, around the entries and around the exits.
@@ -640,7 +639,7 @@ def _run_preview(
     key_id: str,
     secret_key: str,
     fred_key: str | None,
-    keys: EarningsKeys,
+    earnings_key: str | None,
     tickers: tuple[str, ...] | None,
     limit: int | None,
 ) -> None:
@@ -650,24 +649,20 @@ def _run_preview(
     clock = MarketClock()
     with (
         requests.Session() as alpaca_session,
-        requests.Session() as earningsapi_session,
-        requests.Session() as finnhub_session,
+        requests.Session() as earnings_session,
         requests.Session() as fred_session,
     ):
         alpaca_http = build_http(market, alpaca_session, market.alpaca_requests_per_minute)
-        earnings_rate = config.earnings.requests_per_minute
-        earningsapi_http = build_http(market, earningsapi_session, earnings_rate)
-        finnhub_http = build_http(market, finnhub_session, earnings_rate)
-        earnings = build_earnings(config, earningsapi_http, finnhub_http, keys)
+        earnings_http = build_earnings_http(config, earnings_session)
+        earnings = build_earnings(config, clock, earnings_http, earnings_key)
         rates = build_rates(market, fred_session, fred_key)
         scanner = build_scanner(config, clock, alpaca_http, earnings, key_id, secret_key, rates)
         universe = scanner.universe_for(tickers) if tickers else scanner.find_reports()
         print(format_universe(universe), flush=True)
         kind = ScanKind.TICKERS if tickers else ScanKind.PREVIEW
         scan = scanner.run(universe, kind, limit)
-    earnings_requests = earningsapi_http.request_count + finnhub_http.request_count
     print(format_report(scan))
-    print(format_summary(scan, alpaca_http.request_count, earnings_requests))
+    print(format_summary(scan, alpaca_http.request_count, earnings_http.request_count))
 
 
 def _run_session(
@@ -675,7 +670,7 @@ def _run_session(
     key_id: str,
     secret_key: str,
     fred_key: str | None,
-    keys: EarningsKeys,
+    earnings_key: str | None,
     database_url: str | None = None,
 ) -> None:
     """Exit code 1 lets systemd restart a crash; 2 (configuration) stops it. Every run,
@@ -708,23 +703,17 @@ def _run_session(
         if worker is not None:
             worker.start()
             syncing = True
-        if not (keys.earningsapi or keys.finnhub):
-            logger.error("no earnings calendar key (EARNINGSAPI_KEY, FINNHUB_API_KEY): exits only")
+        if not earnings_key:
+            logger.error("no earnings calendar key (ALPHAVANTAGE_API_KEY): no download today")
         market = config.market_data
         with (
             requests.Session() as alpaca_session,
-            requests.Session() as earningsapi_session,
-            requests.Session() as finnhub_session,
+            requests.Session() as earnings_session,
             requests.Session() as fred_session,
         ):
             alpaca_http = build_http(market, alpaca_session, market.alpaca_requests_per_minute)
-            earnings_rate = config.earnings.requests_per_minute
-            earnings = build_earnings(
-                config,
-                build_http(market, earningsapi_session, earnings_rate),
-                build_http(market, finnhub_session, earnings_rate),
-                keys,
-            )
+            earnings_http = build_earnings_http(config, earnings_session)
+            earnings = build_earnings(config, clock, earnings_http, earnings_key)
             rates = build_rates(market, fred_session, fred_key)
             scanner = build_scanner(
                 config, clock, alpaca_http, earnings, key_id, secret_key, rates, repository

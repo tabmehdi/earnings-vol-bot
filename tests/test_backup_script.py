@@ -11,6 +11,7 @@ import pytest
 
 SCRIPT = Path(__file__).parents[1] / "scripts" / "backup.sh"
 DATABASE_URL = "postgresql://evbot@db.invalid:5432/postgres"
+CALENDAR = "earnings_calendar/2026-11-19.csv"
 CHAIN = "chains/date=2026-11-19/AAPL_202611192030.parquet"
 RECORD = '{"order_id": "o-1"}\n'
 
@@ -32,6 +33,7 @@ echo "dump" > "$out"
 FAKE_GCLOUD = """#!/usr/bin/env bash
 echo "$@" >> "$FAKE_CALLS/gcloud"
 command="$2"
+[[ "${FAKE_GCLOUD_FAIL_FOR:-none}" != "${!#}" ]] || { echo "fake gcloud: failed" >&2; exit 1; }
 [[ "${FAKE_GCLOUD_FAIL:-}" != "$command" ]] || { echo "fake gcloud: $command failed" >&2; exit 1; }
 source="${@: -2:1}"
 last="${!#}"
@@ -65,6 +67,9 @@ def repo(tmp_path: Path) -> Path:
     history = root / "data" / "snapshots" / "history" / "date=2026-11-19" / "AAPL.parquet"
     history.parent.mkdir(parents=True)
     history.write_bytes(b"history")
+    calendar = root / "data" / "earnings_calendar" / "2026-11-19.csv"
+    calendar.parent.mkdir(parents=True)
+    calendar.write_bytes(b"symbol\n")
     record = root / "data" / "trades" / "orders" / "date=2026-11-19.jsonl"
     record.parent.mkdir(parents=True)
     record.write_text(RECORD, encoding="utf-8")
@@ -131,7 +136,10 @@ def test_the_dump_holds_only_our_schema_and_restores_anywhere(repo: Path) -> Non
 def test_the_chains_are_mirrored_without_ever_deleting_in_the_bucket(repo: Path) -> None:
     run(repo)
 
-    (mirror,) = [call for call in calls(repo, "gcloud") if call.startswith("storage rsync")]
+    mirror, calendars = [c for c in calls(repo, "gcloud") if c.startswith("storage rsync")]
+    assert calendars == (
+        "storage rsync -r -n data/earnings_calendar gs://evbot-backups/earnings_calendar/"
+    )
     assert mirror.split()[2] == "-r"
     assert "-d" not in mirror.split() and "--delete-unmatched-destination-objects" not in mirror
     assert mirror.endswith("data/snapshots/chains gs://evbot-backups/chains/")
@@ -150,7 +158,7 @@ def test_a_pg_dump_older_than_the_server_stops_before_dumping(repo: Path) -> Non
     assert result.returncode == 1
     assert "WARNING" in result.stderr and "pg_dump 17" in result.stderr
     assert calls(repo, "pg_dump") == []
-    assert bucket(repo) == [CHAIN]
+    assert bucket(repo) == [CHAIN, CALENDAR]
 
 
 def test_a_failed_upload_keeps_the_local_dump(repo: Path) -> None:
@@ -159,7 +167,7 @@ def test_a_failed_upload_keeps_the_local_dump(repo: Path) -> None:
     assert result.returncode == 1
     assert "WARNING" in result.stderr and "uploading the dump" in result.stderr
     assert len(list((repo / "data" / "backups").glob("*.dump"))) == 1
-    assert bucket(repo) == [CHAIN]
+    assert bucket(repo) == [CHAIN, CALENDAR]
 
 
 def test_a_failed_dump_uploads_no_dump_and_still_copies_the_chains(repo: Path) -> None:
@@ -167,7 +175,7 @@ def test_a_failed_dump_uploads_no_dump_and_still_copies_the_chains(repo: Path) -
 
     assert result.returncode == 1
     assert "WARNING" in result.stderr and "dumping the database" in result.stderr
-    assert bucket(repo) == [CHAIN]
+    assert bucket(repo) == [CHAIN, CALENDAR]
 
 
 def test_a_second_run_on_the_same_date_keeps_the_first_dump(repo: Path) -> None:
@@ -193,6 +201,25 @@ def test_a_failed_mirror_fails_the_backup(repo: Path) -> None:
     assert result.returncode == 1
     assert "WARNING" in result.stderr and "mirroring the chains" in result.stderr
     assert any(name.startswith("db/") for name in bucket(repo))  # the dump is still made
+
+
+@pytest.mark.parametrize("folder", ["chains", "earnings_calendar"])
+def test_one_failed_mirror_does_not_stop_the_other_steps(repo: Path, folder: str) -> None:
+    result = run(repo, FAKE_GCLOUD_FAIL_FOR=f"gs://evbot-backups/{folder}/")
+
+    assert result.returncode == 1 and "WARNING" in result.stderr
+    kept = {name.split("/")[0] for name in bucket(repo)}
+    assert kept == {"chains", "earnings_calendar", "db"} - {folder}
+
+
+def test_a_missing_calendar_folder_only_warns(repo: Path) -> None:
+    shutil.rmtree(repo / "data" / "earnings_calendar")
+
+    result = run(repo)
+
+    assert result.returncode == 0, result.stderr
+    assert "WARNING: no earnings calendars to back up" in result.stderr
+    assert CHAIN in bucket(repo) and any(name.startswith("db/") for name in bucket(repo))
 
 
 def test_a_missing_bucket_stops_before_anything_runs(repo: Path) -> None:

@@ -53,8 +53,8 @@ class AdvancingClock:
 class FakeEarningsCalendar:
     events: tuple[EarningsEvent, ...]
 
-    def events_on(self, day: date) -> tuple[EarningsEvent, ...]:
-        return tuple(event for event in self.events if event.report_date == day)
+    def events_on(self, days: Sequence[date]) -> tuple[EarningsEvent, ...]:
+        return tuple(event for event in self.events if event.report_date in days)
 
 
 @dataclass(frozen=True, slots=True)

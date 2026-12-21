@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Weekday backup (Phase 6): a mirror of the option chains to gs://$EVBOT_BACKUP_BUCKET/chains/
-# and a pg_dump of the database replica to gs://$EVBOT_BACKUP_BUCKET/db/. Each runs even if the
-# other fails; every dump has its own name, so a repeated run never overwrites one.
+# Weekday backup (Phase 6): mirrors of the option chains to gs://$EVBOT_BACKUP_BUCKET/chains/
+# and of the daily earnings calendars to .../earnings_calendar/, and a pg_dump of the database
+# replica to .../db/. Each runs even if another fails; every dump has its own name, so a repeated run never overwrites one.
 # Run from the repository folder; evbot-backup.service sets it and loads DATABASE_URL and
 # EVBOT_BACKUP_BUCKET from .env. It writes only data/backups/ locally, never touches the bot's
 # records, and never deletes anything in the bucket. Any failure exits 1 with a WARNING.
@@ -25,15 +25,33 @@ trap 'warn "backup failed while ${step}"; exit 1' ERR
 [[ -n "${EVBOT_BACKUP_BUCKET:-}" ]] || fail "EVBOT_BACKUP_BUCKET is not set"
 
 # "|| return 1" on every command: bash ignores set -e in a function called with "||".
+storage_folder() {
+  "$PYTHON" -c 'import sys; from evbot.config import load_config
+print(getattr(load_config().storage, sys.argv[1]), end="")' "$1"
+}
+
 mirror_chains() {
   local snapshots
   step="reading the snapshot folder from the config"
-  snapshots="$("$PYTHON" -c \
-    'from evbot.config import load_config; print(load_config().storage.snapshot_dir, end="")')" || return 1
+  snapshots="$(storage_folder snapshot_dir)" || return 1
   step="mirroring the chains"
   # No -d: files deleted locally stay in the bucket. Chain files never change, so only new
   # ones upload.
   gcloud storage rsync -r "${snapshots}/chains" "gs://${EVBOT_BACKUP_BUCKET}/chains/" || return 1
+}
+
+mirror_calendars() {
+  local calendars
+  step="reading the earnings calendar folder from the config"
+  calendars="$(storage_folder earnings_calendar_dir)" || return 1
+  step="mirroring the earnings calendars"
+  if [[ ! -d "$calendars" ]]; then
+    warn "no earnings calendars to back up: ${calendars} does not exist"
+    return 0
+  fi
+  # -n: the day's file can still change after a backup (a later download), and the VM may not
+  # overwrite in the bucket: without it, that one file would fail every later backup.
+  gcloud storage rsync -r -n "$calendars" "gs://${EVBOT_BACKUP_BUCKET}/earnings_calendar/" || return 1
 }
 
 dump_database() {
@@ -62,9 +80,10 @@ dump_database() {
 
 stamp="$(TZ=America/New_York date +%F_%H%M%S)"
 failed=0
-# The chains first: they exist nowhere else, while the database is itself a replica.
+# The chains and calendars first: they exist nowhere else, while the database is itself a replica.
 mirror_chains || { warn "backup failed while ${step}"; failed=1; }
+mirror_calendars || { warn "backup failed while ${step}"; failed=1; }
 dump_database || { warn "backup failed while ${step}"; failed=1; }
 (( failed == 0 )) || exit 1
 
-echo "backup done: db/${stamp}.dump and chains/ in gs://${EVBOT_BACKUP_BUCKET}"
+echo "backup done: db/${stamp}.dump, chains/ and earnings_calendar/ in gs://${EVBOT_BACKUP_BUCKET}"

@@ -35,7 +35,7 @@ flowchart LR
 - mypy in strict mode and ruff on every commit, plus 3 import-linter contracts that fail the build if a layer imports something it shouldn't.
 - Running unattended on a Google Cloud e2-micro since November. One systemd timer runs the trading day (exits, scan, entries), and separate timers run a 15-minute safety sync to Postgres, the end-of-day quote audit and the weekday backup.
 - Recovers from crashes mid-session. A fill is final once its position file is written (an atomic replace), and a restarted session never opens or closes the same position twice.
-- Weekday backups to Cloud Storage: a `pg_dump` of the database and a mirror of the option-chain snapshots. The restore procedure is tested end to end on a migrated test database.
+- Weekday backups to Cloud Storage: a `pg_dump` of the database and mirrors of the option-chain snapshots and the daily earnings calendars. The restore procedure is tested end to end on a migrated test database.
 - The fakes used in unit tests run through the same contract tests as the real adapters, so they stay consistent with each other.
 
 ## Architecture
@@ -43,7 +43,7 @@ flowchart LR
 flowchart LR
     main["main_live / main_sync<br/>(wiring)"]
     subgraph edge["Adapters"]
-        adapters["Alpaca, EarningsAPI, Finnhub, FRED<br/>JSONL, Parquet, Postgres"]
+        adapters["Alpaca, Alpha Vantage, FRED<br/>JSONL, Parquet, Postgres"]
     end
     subgraph core["Core, no I/O"]
         app["App services<br/>Scanner, TradingBot"]
@@ -65,7 +65,7 @@ I used a ports and adapters architecture. The domain and strategy code is plain 
 - **Fills are simulated, from live quotes.** I'm testing the strategy, not order execution, so the bot no longer sends orders. Each leg fills at its mid plus or minus a share (alpha) of its half-spread: 0.55 for tight quotes, 0.65 for medium, 0.75 for wide ones. A calendar gets a 0.8 package discount on that cost, and every leg pays 0.65 per contract in commission. The table is versioned, and every position records which version priced it, so results can be recomputed later at any alpha from the stored quotes. The earlier Alpaca paper fills stay in the records under their own tag.
 - **Quotes are checked before they price a fill.** A stale quote, no bid on the leg being sold, no ask on the leg being bought, or a close whose natural price is under 10% of its mid (a real paper exit once saw 0.01 against a mid of 0.67) is fetched again a minute later. An entry that never gets a good quote is skipped. An exit keeps retrying until 5 minutes before the close. If the short leg expires that day, it is valued at its intrinsic price and the long leg is sold at its last good quote.
 - **A calendar with no value left closes for a debit.** When both legs end up deep in the money, the model price of the close can be negative, and the position is closed anyway rather than held for a credit that will never come.
-- **A calendar outage never stops the session.** The earnings calendar comes from EarningsAPI, with Finnhub as a fallback. It is fetched at 9:00 and again at 15:30; a failed fetch is retried every 30 minutes. With no calendar at all, the day has no scan, but the exits still run. I changed this after the old source started blocking the VM and the session crashed into a restart loop.
+- **A calendar outage never stops the session.** The earnings calendar comes from Alpha Vantage as one file, downloaded at 9:00 and again at 15:30. The service sends some errors as normal answers, so a file only counts if its header, its rows and its size are right. Each day's file is kept: after a failed download the newest one up to 4 days old is used, and they will show how accurate the predicted dates were. A report with no timing is never traded. With no calendar at all, the day has no scan, but the exits still run. I changed this after the old source started blocking the VM and the session crashed into a restart loop.
 - **The 15:35 scan locks the contracts.** It picks the exact strikes and expiries, and the re-checks right before entry reuse them, so quote noise between two scans can't change the contracts after the decision is made.
 
 ## Current status
@@ -90,14 +90,14 @@ The backtester (Phase 9) will decide whether this ever moves beyond paper tradin
 |---|---|
 | Language | Python 3.12, uv |
 | Quality | pytest, mypy (strict), ruff, import-linter, GitHub Actions |
-| Market data | Alpaca (option quotes, price history, trading calendar), EarningsAPI earnings calendar (Finnhub as fallback), FRED rates |
+| Market data | Alpaca (option quotes, price history, trading calendar), Alpha Vantage earnings calendar, FRED rates |
 | Storage | JSONL, Parquet (pyarrow), Postgres 17 on Supabase (psycopg 3) |
 | Ops | Google Cloud e2-micro VM, systemd timers, Cloud Storage |
 
 ## Quick start
 ```bash
 uv sync
-cp .env.example .env        # ALPACA_API_KEY, ALPACA_SECRET_KEY, EARNINGSAPI_KEY (or FINNHUB_API_KEY)
+cp .env.example .env        # ALPACA_API_KEY, ALPACA_SECRET_KEY, ALPHAVANTAGE_API_KEY
 uv run pytest -m "not integration"
 uv run python -m evbot.main_live preview --limit 10   # scans real earnings tickers, never trades
 ```
@@ -109,7 +109,7 @@ src/evbot/
   strategy/   metrics, filters, verdict, selection, sizing, fill model
   ports/      interfaces to the outside world
   app/        Scanner, TradingBot, PaperAccount
-  adapters/   Alpaca, EarningsAPI, Finnhub, FRED, JSONL, Parquet, Postgres
+  adapters/   Alpaca, Alpha Vantage, FRED, JSONL, Parquet, Postgres
 migrations/   Postgres schema
 scripts/      VM installer, daily backup
 ```

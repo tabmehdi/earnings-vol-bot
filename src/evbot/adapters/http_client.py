@@ -7,6 +7,8 @@ import requests
 from evbot.adapters.rate_limiter import RateLimiter
 
 RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+# A daily quota can ask for hours: waiting that long would hold up the session's exits.
+MAX_RETRY_AFTER_SECONDS = 60.0
 
 Params = Mapping[str, str | int | float]
 
@@ -30,6 +32,10 @@ class JsonGetter(Protocol):
         params: Params | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> Any: ...
+
+
+class TextGetter(Protocol):
+    def get_text(self, url: str, params: Params | None = None) -> str: ...
 
 
 class RequestsJsonHttpClient:
@@ -60,6 +66,16 @@ class RequestsJsonHttpClient:
         params: Params | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> Any:
+        return self._decoded(self._answer(url, params, headers), url)
+
+    def get_text(self, url: str, params: Params | None = None) -> str:
+        response = self._answer(url, params, None)
+        self._refuse_errors(response, url)
+        return response.content.decode("utf-8-sig", errors="replace")
+
+    def _answer(
+        self, url: str, params: Params | None, headers: Mapping[str, str] | None
+    ) -> requests.Response:
         failure = "no attempt made"
         last_status: int | None = None
         last_body = ""
@@ -71,11 +87,15 @@ class RequestsJsonHttpClient:
                 response = self._session.get(
                     url, params=params, headers=headers, timeout=self._timeout
                 )
-            except (requests.ConnectionError, requests.Timeout) as error:
+            except (
+                requests.ConnectionError,
+                requests.Timeout,
+                requests.exceptions.ChunkedEncodingError,  # the answer was cut short
+            ) as error:
                 failure = f"{type(error).__name__} calling {url}"
             else:
                 if response.status_code not in RETRYABLE_STATUSES:
-                    return self._decoded(response, url)
+                    return response
                 failure = f"HTTP {response.status_code} from {url}"
                 last_status, last_body = response.status_code, response.text[:500]
                 retry_after = self._retry_after(response)
@@ -88,13 +108,17 @@ class RequestsJsonHttpClient:
             self._limiter.acquire()
 
     @staticmethod
-    def _decoded(response: requests.Response, url: str) -> Any:
+    def _refuse_errors(response: requests.Response, url: str) -> None:
         if response.status_code >= 400:
             raise HttpRequestError(
                 f"HTTP {response.status_code} from {url}",
                 response.status_code,
                 response.text[:500],
             )
+
+    @classmethod
+    def _decoded(cls, response: requests.Response, url: str) -> Any:
+        cls._refuse_errors(response, url)
         if response.status_code == 204 or not response.content:
             return None
         try:
@@ -105,6 +129,6 @@ class RequestsJsonHttpClient:
     @staticmethod
     def _retry_after(response: requests.Response) -> float | None:
         try:
-            return float(response.headers["Retry-After"])
+            return min(float(response.headers["Retry-After"]), MAX_RETRY_AFTER_SECONDS)
         except (KeyError, ValueError):
             return None

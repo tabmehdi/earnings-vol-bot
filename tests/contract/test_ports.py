@@ -5,11 +5,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
-from requests import Response
 
 from evbot.adapters.alpaca_trading_calendar import AlpacaTradingCalendar
-from evbot.adapters.earningsapi_calendar import EarningsApiCalendar
-from evbot.adapters.finnhub_earnings_calendar import FinnhubEarningsCalendar
+from evbot.adapters.alphavantage_calendar import AlphaVantageCalendar, FileRules
 from evbot.adapters.jsonl_trade_repository import JsonlTradeRepository
 from evbot.adapters.market_clock import MarketClock
 from evbot.adapters.parquet_snapshot_store import ParquetSnapshotStore
@@ -44,7 +42,7 @@ from tests.fixtures.alpaca_server import (
     contract_row,
     option_snapshot,
 )
-from tests.fixtures.http import SeenRequest, json_client, response
+from tests.fixtures.http import json_client, response
 
 NEW_YORK = ZoneInfo("America/New_York")
 REPORT_DAY = date(2026, 11, 10)
@@ -62,40 +60,31 @@ def test_clock_is_timezone_aware(clock: Clock) -> None:
 # EarningsCalendar
 
 
-def earningsapi() -> EarningsApiCalendar:
-    def handler(request: SeenRequest) -> Response:
-        if request.url.params["date"] == REPORT_DAY.isoformat():
-            return response(200, {"pre": [{"symbol": "AAPL"}], "after": [], "notSupplied": []})
-        return response(200, {"pre": [], "after": [], "notSupplied": []})
-
-    return EarningsApiCalendar(json_client(handler, max_retries=0), "https://e.test/x", "key")
-
-
-def finnhub() -> FinnhubEarningsCalendar:
-    def handler(request: SeenRequest) -> Response:
-        day = request.url.params["from"]
-        rows = [{"symbol": "AAPL", "date": day, "hour": "bmo"}] if day == "2026-11-10" else []
-        return response(200, {"earningsCalendar": rows})
-
-    return FinnhubEarningsCalendar(json_client(handler, max_retries=0), "https://f.test/x", "t")
+def alphavantage(folder: Path) -> AlphaVantageCalendar:
+    header = "symbol,name,reportDate,fiscalDateEnding,estimate,currency,timeOfTheDay\n"
+    row = "AAPL,APPLE INC,2026-11-10,2026-09-30,,USD,pre-market\n"
+    http = json_client(lambda _: response(200, content=(header + row).encode()), max_retries=0)
+    rules = FileRules(min_rows=1, max_bad_row_share=0.0)
+    return AlphaVantageCalendar(
+        http, FixedClock(SCAN_TIME), "https://av.test/x", "key", folder, rules, 4, 10
+    )
 
 
-@pytest.fixture(params=["fake", "earningsapi", "finnhub"])
-def earnings(request: pytest.FixtureRequest) -> EarningsCalendar:
+@pytest.fixture(params=["fake", "adapter"])
+def earnings(request: pytest.FixtureRequest, tmp_path: Path) -> EarningsCalendar:
     if request.param == "fake":
         return FakeEarningsCalendar((EarningsEvent("AAPL", REPORT_DAY, ReportTiming.BMO),))
-    adapters = {"earningsapi": earningsapi, "finnhub": finnhub}
-    return adapters[request.param]()
+    return alphavantage(tmp_path)
 
 
-def test_events_on_returns_that_days_reports(earnings: EarningsCalendar) -> None:
-    events = earnings.events_on(REPORT_DAY)
+def test_events_on_returns_those_days_reports(earnings: EarningsCalendar) -> None:
+    events = earnings.events_on((QUIET_DAY, REPORT_DAY))
 
     assert [(e.symbol, e.report_date) for e in events] == [("AAPL", REPORT_DAY)]
 
 
 def test_events_on_a_quiet_day_is_empty(earnings: EarningsCalendar) -> None:
-    assert earnings.events_on(QUIET_DAY) == ()
+    assert earnings.events_on((QUIET_DAY,)) == ()
 
 
 # MarketDataProvider

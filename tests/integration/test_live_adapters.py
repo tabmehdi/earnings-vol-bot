@@ -1,7 +1,9 @@
 """Calls the real services. Run in US market hours: quotes older than 5 min are dropped."""
 
 import os
-from datetime import date, timedelta
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import requests
@@ -9,13 +11,12 @@ from dotenv import load_dotenv
 
 from evbot.adapters.alpaca_market_data import AlpacaMarketData
 from evbot.adapters.alpaca_trading_calendar import AlpacaTradingCalendar
-from evbot.adapters.earningsapi_calendar import EarningsApiCalendar
-from evbot.adapters.finnhub_earnings_calendar import FinnhubEarningsCalendar
 from evbot.adapters.fred_risk_free_rate import FredRiskFreeRate
 from evbot.adapters.http_client import RequestsJsonHttpClient
 from evbot.adapters.market_clock import MarketClock
 from evbot.config import load_config
 from evbot.domain.snapshots import DataFeeds
+from evbot.main_live import build_earnings, build_earnings_http
 
 pytestmark = pytest.mark.integration
 
@@ -24,7 +25,7 @@ CONFIG = load_config().market_data
 
 @pytest.fixture
 def http() -> RequestsJsonHttpClient:
-    """Alpaca's client; each earnings source gets its own session below, as in main_live."""
+    """Alpaca's client; the earnings calendar gets its own session below, as in main_live."""
     return client_on_new_session()
 
 
@@ -97,33 +98,19 @@ def earnings_key(name: str) -> str:
     return key
 
 
-def next_weekday() -> date:
-    day = date.today() + timedelta(days=1)  # shortcut: holidays are not skipped, a test only
-    while day.weekday() >= 5:
-        day += timedelta(days=1)
-    return day
-
-
-def test_earningsapi_lists_a_weekdays_reports() -> None:
-    url = load_config().earnings.earningsapi_url
-    day = next_weekday()
-    calendar = EarningsApiCalendar(client_on_new_session(), url, earnings_key("EARNINGSAPI_KEY"))
-
-    events = calendar.events_on(day)
-
-    assert all(event.report_date == day for event in events)
-
-
-def test_finnhub_lists_a_weekdays_reports() -> None:
-    url = load_config().earnings.finnhub_url
-    day = next_weekday()
-    calendar = FinnhubEarningsCalendar(
-        client_on_new_session(), url, earnings_key("FINNHUB_API_KEY")
+def test_alphavantage_lists_reports_from_one_download(tmp_path: Path) -> None:
+    config, clock = load_config(), MarketClock()
+    config = replace(
+        config, storage=replace(config.storage, earnings_calendar_dir=str(tmp_path / "calendar"))
     )
+    http = build_earnings_http(config, requests.Session())
+    calendar = build_earnings(config, clock, http, earnings_key("ALPHAVANTAGE_API_KEY"))
+    today = clock.now().date()
 
-    events = calendar.events_on(day)
+    events = calendar.events_on([today + timedelta(days=n) for n in range(60)])
 
-    assert all(event.report_date == day for event in events)
+    assert events
+    assert http.request_count == 1
 
 
 def test_alpaca_calendar_finds_real_sessions(calendar: AlpacaTradingCalendar) -> None:

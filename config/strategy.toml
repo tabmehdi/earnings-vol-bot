@@ -84,12 +84,18 @@ quote_retry_seconds = 60
 
 [earnings]
 # The session fetches the calendar at its start and once more at close - 30 (the scan uses
-# that list if it came, else the first); a failed fetch is retried this often, and once more
-# at the scan. EarningsAPI's free tier allows 600 calls in 30 days: a normal day makes 4.
+# that list if it came, else the first). One download covers every date. Alpha Vantage's free
+# tier allows 25 calls a day: a normal day makes 2, and a day with no calendar at all at most 16.
+url = "https://www.alphavantage.co/query"   # ALPHAVANTAGE_API_KEY
+max_retries = 1                  # per download, after a timeout or a server error
+min_rows = 1000                  # fewer valid rows: the file is refused (1,702 on 2026-12-21)
+max_bad_row_share = 0.01         # more malformed rows than this: the file is refused
+max_copy_age_days = 4            # a failed download uses the newest saved copy up to this old
+reuse_minutes = 10               # a restarted session does not download a file this recent again
 earningsapi_url = "https://api.earningsapi.com/v2/calendar/earnings"   # first; EARNINGSAPI_KEY
 finnhub_url = "https://finnhub.io/api/v1/calendar/earnings"           # if it fails; FINNHUB_API_KEY
 requests_per_minute = 30         # each; EarningsAPI allows 60, Finnhub 60 on its free tiers
-retry_minutes = 30
+retry_minutes = 60               # with no usable copy, try again this often, and at the scan
 refresh_minutes_before_close = 30
 
 [storage]
@@ -98,6 +104,7 @@ signals_dir = "data/signals"
 logs_dir = "data/logs"
 locks_dir = "data/locks"
 trades_dir = "data/trades"
+earnings_calendar_dir = "data/earnings_calendar"   # one CSV per day, as downloaded
 
 [sync]
 # The database backfill starts here (ADR 0008); positions are always copied.

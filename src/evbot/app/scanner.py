@@ -95,11 +95,12 @@ class Scanner:
         """Today's and next session's reports, from the earnings calendar."""
         today = self.clock.now().date()
         next_session = self.trading_calendar.next_session(today)
+        events = self.earnings.events_on((today, next_session))
         return ScanUniverse(
             today,
             next_session,
-            self.earnings.events_on(today),
-            self.earnings.events_on(next_session),
+            tuple(e for e in events if e.report_date == today),
+            tuple(e for e in events if e.report_date == next_session),
         )
 
     def universe_for(self, tickers: Sequence[str]) -> ScanUniverse:

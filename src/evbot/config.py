@@ -75,6 +75,7 @@ class StorageConfig:
     logs_dir: str
     locks_dir: str
     trades_dir: str
+    earnings_calendar_dir: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +114,12 @@ class EarningsConfig:
     earningsapi_url: str
     finnhub_url: str
     requests_per_minute: int
+    url: str
+    max_retries: int  # per download, after a timeout or a server error
+    min_rows: int  # a file with fewer valid rows is refused
+    max_bad_row_share: float  # so is one with more malformed rows than this
+    max_copy_age_days: int  # after a failed download, an older saved copy is not used
+    reuse_minutes: float  # a file downloaded this recently is not downloaded again
     retry_minutes: float
     refresh_minutes_before_close: int
 

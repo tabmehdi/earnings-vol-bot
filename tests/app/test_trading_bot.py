@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from typing import Any
@@ -76,7 +77,7 @@ SETTINGS = SessionSettings(
     recheck_count=2,
     recheck_gap_seconds=60,
     quote_retry_seconds=60,
-    earnings_retry_minutes=30,
+    earnings_retry_minutes=60,
     earnings_refresh_minutes_before_close=30,
 )
 SIZER = FixedRiskSizer(max_risk_per_trade_pct=0.02, max_contracts=10)
@@ -1041,14 +1042,14 @@ class FlakyEarnings:
     later_from: datetime | None = None
     asked: list[datetime] = field(default_factory=list)
 
-    def events_on(self, day: date) -> tuple[EarningsEvent, ...]:
+    def events_on(self, days: Sequence[date]) -> tuple[EarningsEvent, ...]:
         now = self.clock.now()
         self.asked.append(now)
         if self.failing is not None and self.failing(now):
-            raise EarningsCalendarError("Finnhub: ReadTimeout calling https://finnhub.test")
+            raise EarningsCalendarError("Alpha Vantage: ReadTimeout calling https://av.test")
         late = self.later is not None and self.later_from is not None and now >= self.later_from
         events = self.later if late and self.later is not None else self.events
-        return tuple(e for e in events if e.report_date == day)
+        return tuple(e for e in events if e.report_date in days)
 
 
 def with_earnings(h: Harness, earnings: FlakyEarnings) -> Harness:
@@ -1063,7 +1064,7 @@ def test_the_calendar_is_fetched_at_the_start_and_at_close_minus_30_only() -> No
 
     h.bot.run_session()
 
-    assert earnings.asked == [THU_MORNING, THU_MORNING, at(THU, 15, 30), at(THU, 15, 30)]
+    assert earnings.asked == [THU_MORNING, at(THU, 15, 30)]
     assert len(entries(h)) == 1
 
 
@@ -1089,7 +1090,7 @@ def test_a_failed_refresh_keeps_the_mornings_list() -> None:
     assert h.repository.earnings == [(THU, (AAPL,))]
 
 
-def test_a_failed_morning_fetch_is_retried_every_30_minutes(
+def test_a_failed_morning_fetch_is_retried_every_hour(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     h = harness()
@@ -1099,10 +1100,10 @@ def test_a_failed_morning_fetch_is_retried_every_30_minutes(
     with caplog.at_level(logging.WARNING):
         h.bot.run_session()
 
-    # 9:00 fails; after the 9:45 exits, 10:15 works; then the 15:30 refresh.
-    assert sorted(set(earnings.asked)) == [THU_MORNING, at(THU, 10, 15), at(THU, 15, 30)]
+    # 9:00 fails; after the 9:45 exits, 10:45 works; then the 15:30 refresh.
+    assert sorted(set(earnings.asked)) == [THU_MORNING, at(THU, 10, 45), at(THU, 15, 30)]
     assert len(entries(h)) == 1
-    assert "earnings calendar at the session start failed: Finnhub: ReadTimeout" in caplog.text
+    assert "calendar at the session start failed: Alpha Vantage: ReadTimeout" in caplog.text
 
 
 def test_no_calendar_all_day_means_no_scan_but_the_exits_still_run(
@@ -1122,7 +1123,8 @@ def test_no_calendar_all_day_means_no_scan_but_the_exits_still_run(
     assert h.repository.scans == [] and h.repository.earnings == []
     assert closed(h).exit is not None
     assert "no earnings calendar today: no scan and no entries" in caplog.text
-    assert len(earnings.asked) <= 2 * 16  # the start, half-hourly retries, refresh, scan
+    # The start, hourly retries, the refresh, the scan; at most 2 calls each, and 25 a day.
+    assert len(earnings.asked) == 8 and SETTINGS.earnings_retry_minutes == 60
 
 
 def test_a_session_restarted_after_the_scan_asks_no_calendar() -> None:

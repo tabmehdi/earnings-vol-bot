@@ -75,6 +75,32 @@ def test_rate_limit_waits_for_retry_after() -> None:
     assert delays == [7.0]
 
 
+def test_a_retry_after_of_hours_waits_at_most_a_minute() -> None:
+    delays: list[float] = []
+    limited = response(429, headers={"Retry-After": "86400"})
+    client, _ = client_returning([limited, response(200, [])], delays)
+
+    client.get(URL)
+
+    assert delays == [60.0]
+
+
+def test_an_answer_cut_short_is_retried() -> None:
+    answers = iter([requests.exceptions.ChunkedEncodingError("IncompleteRead"), b"a,b\n"])
+
+    def handler(_: SeenRequest) -> requests.Response:
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return response(200, content=answer)
+
+    client = RequestsJsonHttpClient(
+        session_on(FakeTransport(handler)), 1.0, 1, 1.0, sleep=lambda _: None
+    )
+
+    assert client.get_text(URL) == "a,b\n"
+
+
 def test_unreadable_retry_after_falls_back_to_backoff() -> None:
     delays: list[float] = []
     limited = response(429, headers={"Retry-After": "soon"})

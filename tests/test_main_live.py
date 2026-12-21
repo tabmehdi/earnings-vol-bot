@@ -184,6 +184,7 @@ def config_in(tmp_path: Path) -> StrategyConfig:
         logs_dir=str(tmp_path / "logs"),
         locks_dir=str(tmp_path / "locks"),
         trades_dir=str(tmp_path / "trades"),
+        earnings_calendar_dir=str(tmp_path / "earnings_calendar"),
     )
     return replace(config, storage=storage)
 
@@ -197,7 +198,7 @@ def run_main(
     monkeypatch.setattr(main_live, "load_dotenv", lambda: False)
     monkeypatch.setenv("ALPACA_API_KEY", "key")
     monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
-    monkeypatch.setenv("EARNINGSAPI_KEY", "earnings-key")
+    monkeypatch.setenv("ALPHAVANTAGE_API_KEY", "earnings-key")
     monkeypatch.setattr(main_live, "load_config", lambda: config_in(tmp_path))
     monkeypatch.setattr(main_live, "build_scanner", lambda *_: scanner)
     main_live.main(list(arguments))
@@ -559,33 +560,13 @@ def test_the_daily_audit_does_nothing_on_a_day_without_a_session(
     assert "2026-11-23 is not a trading session" in capsys.readouterr().out
 
 
-# The earnings sources
-
-
-@pytest.mark.parametrize(
-    ("keys", "names"),
-    [
-        (main_live.EarningsKeys("e", "f"), ["EarningsAPI", "Finnhub"]),
-        (main_live.EarningsKeys(None, "f"), ["Finnhub"]),
-        (main_live.EarningsKeys("e", None), ["EarningsAPI"]),
-        (main_live.EarningsKeys(None, None), []),
-    ],
-)
-def test_earningsapi_comes_first_and_a_source_without_its_key_is_left_out(
-    keys: main_live.EarningsKeys, names: list[str]
-) -> None:
-    http = SimpleNamespace()
-
-    earnings = main_live.build_earnings(load_config(), http, http, keys)  # type: ignore[arg-type]
-
-    assert [name for name, _ in earnings.sources] == names
+# The earnings calendar
 
 
 def test_a_preview_without_an_earnings_key_stops_with_a_message(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.delenv("EARNINGSAPI_KEY", raising=False)
-    monkeypatch.delenv("FINNHUB_API_KEY", raising=False)
+    monkeypatch.delenv("ALPHAVANTAGE_API_KEY", raising=False)
     monkeypatch.setattr(main_live, "load_dotenv", lambda: False)
     monkeypatch.setenv("ALPACA_API_KEY", "key")
     monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
@@ -594,14 +575,13 @@ def test_a_preview_without_an_earnings_key_stops_with_a_message(
         main_live.main(["preview"])
 
     assert exit_info.value.code == 2
-    assert "EARNINGSAPI_KEY or FINNHUB_API_KEY" in capsys.readouterr().err
+    assert "ALPHAVANTAGE_API_KEY" in capsys.readouterr().err
 
 
 def test_a_session_without_an_earnings_key_says_so_and_still_runs(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.delenv("EARNINGSAPI_KEY", raising=False)
-    monkeypatch.delenv("FINNHUB_API_KEY", raising=False)
+    monkeypatch.delenv("ALPHAVANTAGE_API_KEY", raising=False)
     bot = StubBot()
     monkeypatch.setattr(main_live, "build_trading_bot", lambda *_: bot)
     monkeypatch.setattr(main_live, "load_dotenv", lambda: False)
@@ -613,7 +593,7 @@ def test_a_session_without_an_earnings_key_says_so_and_still_runs(
     main_live.main(["session"])
 
     assert bot.runs == 1
-    assert "no earnings calendar key (EARNINGSAPI_KEY, FINNHUB_API_KEY)" in session_log(tmp_path)
+    assert "no earnings calendar key (ALPHAVANTAGE_API_KEY)" in session_log(tmp_path)
 
 
 # The session's background copy to the database

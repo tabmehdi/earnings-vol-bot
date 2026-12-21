@@ -45,17 +45,18 @@ class SessionSettings:
 @dataclass(frozen=True, slots=True)
 class TradingBot:
     """One trading day on the paper account (ADR 0009): exits at open + 15, the scan at
-    close - 35, entries at close - 15 after the re-checks. Every fill is instant, at the fill
-    model's price, from quotes the quote check accepts.
+    close - 25, two re-checks from close - 16, then the entries at close - 15. Every fill is
+    instant, at the fill model's price, from quotes the quote check accepts. A scan still
+    running at close - 16 delays the re-checks and the entries, never past the cutoff.
 
     A quote that cannot price a fill is fetched again every quote_retry_seconds: an entry
-    until the entry cutoff (close - 5), then it is skipped; an exit until close - 45 (the
+    until the entry cutoff (close - 5), then it is skipped; an exit until close - 30 (the
     calendar refresh), and again after the entries until close - 5. On the front's expiry day
     a position still open then is closed with the front at its intrinsic value and the back at
     its last good quote of the day; otherwise it stays open (ERROR) and the next session tries
     again.
 
-    The earnings calendar is fetched at the session start and again at close - 45 (it may
+    The earnings calendar is fetched at the session start and again at close - 30 (it may
     have changed); the scan uses the later list if that fetch worked, else the earlier one. A
     failed fetch is retried every earnings_retry_minutes, and once more at the scan. With no
     calendar at all, the day has no scan and no entries (ERROR) and the exits go on: a

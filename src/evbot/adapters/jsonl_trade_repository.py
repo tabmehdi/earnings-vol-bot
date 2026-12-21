@@ -233,7 +233,7 @@ class JsonlTradeRepository:
                 yield self._parsed(path, _earnings_list)
         position_signals = {p.entry_signal_id for p in self.all_positions() if p.entry_signal_id}
         for folder in _dated(self._root, "date=", date.min, suffix=""):
-            # By the New York time in the name, so the 15:25 scan comes before its re-checks.
+            # By the New York time in the name, so the 15:35 scan comes before its re-checks.
             for path in sorted(folder.glob("*.jsonl"), key=lambda p: p.stem.rsplit("_", 1)[-1]):
                 if not wanted(path):
                     continue

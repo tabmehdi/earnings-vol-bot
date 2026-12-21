@@ -11,6 +11,7 @@ from evbot.app.scanner import SPREAD_LOCKED, Scanner
 from evbot.app.session_report import count_day
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.app.trading_bot import SessionSettings, TradingBot
+from evbot.config import DEFAULT_CONFIG_PATH, load_config
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.marks import MarkPurpose
 from evbot.domain.options import OptionContract, OptionQuote, OptionRight
@@ -19,6 +20,7 @@ from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.snapshots import ChainSnapshot, DataFeeds
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position
+from evbot.main_live import session_settings
 from evbot.ports.errors import EarningsCalendarError, MarketDataError
 from evbot.strategy.risk import RiskManager
 from evbot.strategy.sizing import FixedRiskSizer
@@ -67,15 +69,15 @@ SESSIONS = dict(
 )
 SETTINGS = SessionSettings(
     exit_minutes_after_open=15,
-    scan_minutes_before_close=35,
+    scan_minutes_before_close=25,
     slow_scan_minutes=5,
-    entry_minutes_before_close=15,
+    entry_minutes_before_close=16,
     entry_cutoff_minutes_before_close=5,
     recheck_count=2,
     recheck_gap_seconds=60,
     quote_retry_seconds=60,
     earnings_retry_minutes=30,
-    earnings_refresh_minutes_before_close=45,
+    earnings_refresh_minutes_before_close=30,
 )
 SIZER = FixedRiskSizer(max_risk_per_trade_pct=0.02, max_contracts=10)
 RISK = RiskManager(
@@ -193,7 +195,7 @@ def harness(
     calendar = FakeTradingCalendar(SESSIONS)
     market = market or FakeMarketData({"AAPL": SNAPSHOT}, {"AAPL": HISTORY})
     repository = repository if repository is not None else InMemoryTradeRepository()
-    scheduler = TradeScheduler(calendar, 15, 15)
+    scheduler = TradeScheduler(calendar, 16, 15)
     scanner = Scanner(
         clock=clock,
         trading_calendar=calendar,
@@ -266,7 +268,7 @@ def test_the_scan_and_the_entry_happen_at_their_times() -> None:
 
     h.bot.run_session()
 
-    assert h.repository.scans[0].started_at == at(THU, 15, 25)
+    assert h.repository.scans[0].started_at == at(THU, 15, 35)
     (position,) = entries(h)
     assert at(THU, 15, 45) <= position.entry.filled_at < at(THU, 15, 55)
 
@@ -280,15 +282,23 @@ def test_the_two_rechecks_are_about_a_minute_apart() -> None:
     assert second - first == timedelta(seconds=60)
 
 
-def test_an_early_close_moves_every_time_earlier() -> None:
+def test_an_early_close_moves_every_configured_time_earlier() -> None:
+    # A 13:00 close, as on 2026-12-24, with the times of config/strategy.toml.
     sessions = {**SESSIONS, THU: (at(THU, 9, 30), at(THU, 13))}
-    h = harness()
+    h = harness(settings=session_settings(load_config(DEFAULT_CONFIG_PATH)))
+    earnings = FlakyEarnings(h.clock)
+    with_earnings(h, earnings)
     h.bot = replace(h.bot, calendar=FakeTradingCalendar(sessions))
 
     h.bot.run_session()
 
-    assert h.repository.scans[0].started_at == at(THU, 12, 25)
-    assert entries(h)[0].entry.filled_at < at(THU, 12, 55)
+    assert earnings.asked[-1] == at(THU, 12, 30)
+    assert [(s.kind, s.started_at) for s in h.repository.scans] == [
+        (ScanKind.SCHEDULED, at(THU, 12, 35)),
+        (ScanKind.RECHECK, at(THU, 12, 44)),
+        (ScanKind.RECHECK, at(THU, 12, 45)),
+    ]
+    assert entries(h)[0].entry.filled_at == at(THU, 12, 45)
 
 
 def test_a_holiday_does_nothing() -> None:
@@ -419,7 +429,7 @@ def test_a_restarted_session_does_not_open_twice() -> None:
 
 
 def test_no_entry_after_the_cutoff(caplog: pytest.LogCaptureFixture) -> None:
-    slow = replace(SETTINGS, recheck_gap_seconds=600)  # re-checks end at 15:55, the cutoff
+    slow = replace(SETTINGS, recheck_gap_seconds=660)  # the second is due at 15:55, the cutoff
     h = harness(settings=slow)
 
     with caplog.at_level(logging.INFO):
@@ -671,7 +681,7 @@ def test_a_recheck_and_the_entry_use_the_fresh_prices_of_the_locked_contracts() 
 
 def test_a_restart_after_the_scan_locks_the_contracts_from_the_saved_scan() -> None:
     repository = InMemoryTradeRepository()
-    first = harness(start=at(THU, 15, 25), repository=repository)
+    first = harness(start=at(THU, 15, 35), repository=repository)
     first.bot.scanner.run(first.bot.scanner.find_reports(), ScanKind.SCHEDULED)
     restarted = harness(
         start=at(THU, 15, 40),
@@ -702,7 +712,7 @@ def test_a_recheck_fails_cleanly_when_a_locked_contract_has_no_quote(
     assert "locked contract AAPL 2026-12-18 100 call has no fresh quote" in caplog.text
 
 
-def test_on_an_early_close_the_lock_comes_from_the_12_25_scan() -> None:
+def test_on_an_early_close_the_lock_comes_from_the_12_35_scan() -> None:
     sessions = {**SESSIONS, THU: (at(THU, 9, 30), at(THU, 13))}
     h = harness(market=ChangingMarketData(SNAPSHOT, MOVED))
     h.bot = replace(h.bot, calendar=FakeTradingCalendar(sessions))
@@ -710,9 +720,9 @@ def test_on_an_early_close_the_lock_comes_from_the_12_25_scan() -> None:
     h.bot.run_session()
 
     scheduled, *rechecks = h.repository.scans
-    assert scheduled.started_at == at(THU, 12, 25)
+    assert scheduled.started_at == at(THU, 12, 35)
     lock = next(f for f in rechecks[0].signals[0].filters if f.name == SPREAD_LOCKED)
-    assert lock.detail == "locked from the scheduled scan at 2026-11-19T12:25:00-05:00"
+    assert lock.detail == "locked from the scheduled scan at 2026-11-19T12:35:00-05:00"
     assert entries(h)[0].spread.strike == 100.0
 
 
@@ -841,7 +851,7 @@ def test_exit_retries_pause_for_the_scan_and_the_entries_then_resume() -> None:
 
     exit_fill = closed(h).exit
     assert exit_fill is not None and at(THU, 15, 50) <= exit_fill.filled_at < at(THU, 15, 55)
-    assert not [m for m in market.fetched if at(THU, 15, 25) <= m < at(THU, 15, 45)]
+    assert not [m for m in market.fetched if at(THU, 15, 30) <= m < at(THU, 15, 44)]
 
 
 def test_on_the_fronts_expiry_day_the_front_settles_at_intrinsic_at_close_minus_5(
@@ -944,7 +954,7 @@ def test_a_session_started_at_noon_goes_straight_to_the_scan_and_the_entries() -
 
     h.bot.run_session()
 
-    assert h.repository.scans[0].started_at == at(THU, 15, 25)
+    assert h.repository.scans[0].started_at == at(THU, 15, 35)
     assert market.fetched and min(market.fetched) >= at(THU, 15, 45)  # no exit work before
     (position,) = h.repository.open_positions()
     assert position.fill_source == "sim-prior-2026-12"
@@ -1010,14 +1020,14 @@ def test_marks_that_cannot_be_fetched_never_stop_the_session(
 
 
 def test_a_session_started_after_the_scan_time_takes_no_exit_marks() -> None:
-    h = harness(start=at(THU, 15, 30))
+    h = harness(start=at(THU, 15, 40))
 
     h.bot.run_session()
 
     assert marks_of(h, MarkPurpose.EXIT_MARK) == []
 
 
-# The earnings calendar: fetched at the start, refreshed at close - 45, never fatal
+# The earnings calendar: fetched at the start, refreshed at close - 30, never fatal
 
 
 @dataclass
@@ -1046,22 +1056,22 @@ def with_earnings(h: Harness, earnings: FlakyEarnings) -> Harness:
     return h
 
 
-def test_the_calendar_is_fetched_at_the_start_and_at_close_minus_45_only() -> None:
+def test_the_calendar_is_fetched_at_the_start_and_at_close_minus_30_only() -> None:
     h = harness()
     earnings = FlakyEarnings(h.clock)
     with_earnings(h, earnings)
 
     h.bot.run_session()
 
-    assert earnings.asked == [THU_MORNING, THU_MORNING, at(THU, 15, 15), at(THU, 15, 15)]
+    assert earnings.asked == [THU_MORNING, THU_MORNING, at(THU, 15, 30), at(THU, 15, 30)]
     assert len(entries(h)) == 1
 
 
 def test_the_scan_uses_the_refreshed_list_and_saves_it() -> None:
-    # At 15:15 AAPL is gone from the calendar (a moved report): no candidate, and the saved
+    # At 15:30 AAPL is gone from the calendar (a moved report): no candidate, and the saved
     # list is that one.
     h = harness()
-    with_earnings(h, FlakyEarnings(h.clock, later=(), later_from=at(THU, 15, 15)))
+    with_earnings(h, FlakyEarnings(h.clock, later=(), later_from=at(THU, 15, 30)))
 
     h.bot.run_session()
 
@@ -1071,7 +1081,7 @@ def test_the_scan_uses_the_refreshed_list_and_saves_it() -> None:
 
 def test_a_failed_refresh_keeps_the_mornings_list() -> None:
     h = harness()
-    with_earnings(h, FlakyEarnings(h.clock, failing=lambda now: now >= at(THU, 15, 15)))
+    with_earnings(h, FlakyEarnings(h.clock, failing=lambda now: now >= at(THU, 15, 30)))
 
     h.bot.run_session()
 
@@ -1089,8 +1099,8 @@ def test_a_failed_morning_fetch_is_retried_every_30_minutes(
     with caplog.at_level(logging.WARNING):
         h.bot.run_session()
 
-    # 9:00 fails; after the 9:45 exits, 10:15 works; then the 15:15 refresh.
-    assert sorted(set(earnings.asked)) == [THU_MORNING, at(THU, 10, 15), at(THU, 15, 15)]
+    # 9:00 fails; after the 9:45 exits, 10:15 works; then the 15:30 refresh.
+    assert sorted(set(earnings.asked)) == [THU_MORNING, at(THU, 10, 15), at(THU, 15, 30)]
     assert len(entries(h)) == 1
     assert "earnings calendar at the session start failed: Finnhub: ReadTimeout" in caplog.text
 

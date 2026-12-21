@@ -35,7 +35,7 @@ def test_default_config_loads_the_earnings_schedule(monkeypatch: pytest.MonkeyPa
 
     earnings = load_config().earnings
 
-    assert (earnings.retry_minutes, earnings.refresh_minutes_before_close) == (30, 45)
+    assert (earnings.retry_minutes, earnings.refresh_minutes_before_close) == (30, 30)
 
 
 def test_default_config_loads_the_sync_settings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -104,7 +104,8 @@ def test_default_config_loads_session_and_execution(monkeypatch: pytest.MonkeyPa
     config = load_config()
 
     assert config.schedule.session_start == "09:00"
-    assert config.schedule.scan_minutes_before_close == 35
+    assert config.schedule.scan_minutes_before_close == 25
+    assert config.schedule.entry_minutes_before_close == 16
     assert config.schedule.slow_scan_minutes == 5
     assert config.schedule.entry_cutoff_minutes_before_close == 5
     assert config.execution.max_risk_per_trade_pct == 0.02

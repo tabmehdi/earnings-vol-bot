@@ -5,7 +5,7 @@
 # It also removes the scan-only timer an older install may have left: the session runs the scan.
 # With DATABASE_URL in .env, it adds the Postgres sync every 15 minutes (9:30 to 16:30) and,
 # at [sync].eod_start, the day's quote audit then a sync;
-# with EVBOT_BACKUP_BUCKET too, pg_dump 17 and a Saturday timer for scripts/backup.sh.
+# with EVBOT_BACKUP_BUCKET too, pg_dump 17 and a weekday 17:00 timer for scripts/backup.sh.
 # Run from the cloned repository as a user with sudo rights:
 #   bash scripts/install_session.sh
 set -euo pipefail
@@ -190,7 +190,7 @@ else
   echo "No DATABASE_URL in .env: the database sync timers are not installed."
 fi
 
-echo "== weekly backup timer"
+echo "== backup timer"
 BACKUP=evbot-backup
 if grep -q '^DATABASE_URL=' .env && grep -q '^EVBOT_BACKUP_BUCKET=' .env; then
   # Supabase runs Postgres 17: pg_dump 17 comes from the PostgreSQL (PGDG) apt repository.
@@ -208,7 +208,7 @@ if grep -q '^DATABASE_URL=' .env && grep -q '^EVBOT_BACKUP_BUCKET=' .env; then
 
   sudo tee "/etc/systemd/system/${BACKUP}.service" >/dev/null <<UNIT
 [Unit]
-Description=evbot weekly backup: database dump and option chains to Cloud Storage
+Description=evbot backup: option chains and database dump to Cloud Storage
 Wants=network-online.target
 After=network-online.target
 
@@ -224,10 +224,10 @@ UNIT
 
   sudo tee "/etc/systemd/system/${BACKUP}.timer" >/dev/null <<UNIT
 [Unit]
-Description=Back up the evbot database and option chains on Saturdays at 10:00 New York time
+Description=Back up the evbot database and option chains at 17:00 New York time on weekdays
 
 [Timer]
-OnCalendar=Sat *-*-* 10:00:00 America/New_York
+OnCalendar=Mon..Fri *-*-* 17:00:00 America/New_York
 # Missed while the VM was off: run on boot.
 Persistent=true
 Unit=${BACKUP}.service

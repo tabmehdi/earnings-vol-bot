@@ -4,12 +4,14 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 SCRIPT = Path(__file__).parents[1] / "scripts" / "backup.sh"
 DATABASE_URL = "postgresql://evbot@db.invalid:5432/postgres"
+CHAIN = "chains/date=2026-11-19/AAPL_202611192030.parquet"
 RECORD = '{"order_id": "o-1"}\n'
 
 FAKE_PG_DUMP = """#!/usr/bin/env bash
@@ -18,6 +20,7 @@ if [[ "$1" == "--version" ]]; then
   exit 0
 fi
 echo "$@" >> "$FAKE_CALLS/pg_dump"
+[[ -z "${FAKE_PG_FAIL:-}" ]] || { echo "fake pg_dump: failed" >&2; exit 1; }
 for arg in "$@"; do
   case "$arg" in -f=*|--file=*) out="${arg#*=}" ;; esac
 done
@@ -147,7 +150,7 @@ def test_a_pg_dump_older_than_the_server_stops_before_dumping(repo: Path) -> Non
     assert result.returncode == 1
     assert "WARNING" in result.stderr and "pg_dump 17" in result.stderr
     assert calls(repo, "pg_dump") == []
-    assert bucket(repo) == []
+    assert bucket(repo) == [CHAIN]
 
 
 def test_a_failed_upload_keeps_the_local_dump(repo: Path) -> None:
@@ -156,7 +159,32 @@ def test_a_failed_upload_keeps_the_local_dump(repo: Path) -> None:
     assert result.returncode == 1
     assert "WARNING" in result.stderr and "uploading the dump" in result.stderr
     assert len(list((repo / "data" / "backups").glob("*.dump"))) == 1
-    assert bucket(repo) == []
+    assert bucket(repo) == [CHAIN]
+
+
+def test_a_failed_dump_uploads_no_dump_and_still_copies_the_chains(repo: Path) -> None:
+    result = run(repo, FAKE_PG_FAIL="1")
+
+    assert result.returncode == 1
+    assert "WARNING" in result.stderr and "dumping the database" in result.stderr
+    assert bucket(repo) == [CHAIN]
+
+
+def test_a_second_run_on_the_same_date_keeps_the_first_dump(repo: Path) -> None:
+    assert run(repo).returncode == 0
+    (first,) = [name for name in bucket(repo) if name.startswith("db/")]
+    kept = repo.parent / "buckets" / "evbot-backups" / first
+    kept.write_text("the first dump", encoding="utf-8")
+    time.sleep(1.1)  # dumps are named to the second
+    late = repo / "data" / "snapshots" / "chains" / "date=2026-11-19" / "LATE.parquet"
+    late.write_bytes(b"parquet")
+
+    result = run(repo)
+
+    assert result.returncode == 0, result.stderr
+    assert kept.read_text(encoding="utf-8") == "the first dump"
+    assert len([name for name in bucket(repo) if name.startswith("db/")]) == 2
+    assert "chains/date=2026-11-19/LATE.parquet" in bucket(repo)
 
 
 def test_a_failed_mirror_fails_the_backup(repo: Path) -> None:
@@ -164,6 +192,7 @@ def test_a_failed_mirror_fails_the_backup(repo: Path) -> None:
 
     assert result.returncode == 1
     assert "WARNING" in result.stderr and "mirroring the chains" in result.stderr
+    assert any(name.startswith("db/") for name in bucket(repo))  # the dump is still made
 
 
 def test_a_missing_bucket_stops_before_anything_runs(repo: Path) -> None:

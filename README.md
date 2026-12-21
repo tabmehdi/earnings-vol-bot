@@ -27,15 +27,15 @@ flowchart LR
     C --> D[Exit next morning]
     D --> E[(JSONL records)]
     E --> F[(Postgres sync)]
-    F --> G[Weekly backup]
+    F --> G[Daily backup]
 ```
 
 ## Highlights
 - About 720 unit tests, 19 more that run against a real Postgres in CI, and 7 integration tests against the live APIs.
 - mypy in strict mode and ruff on every commit, plus 3 import-linter contracts that fail the build if a layer imports something it shouldn't.
-- Running unattended on a Google Cloud e2-micro since November. One systemd timer runs the trading day (exits, scan, entries), and separate timers run a 15-minute safety sync to Postgres, the end-of-day quote audit and the weekly backup.
+- Running unattended on a Google Cloud e2-micro since November. One systemd timer runs the trading day (exits, scan, entries), and separate timers run a 15-minute safety sync to Postgres, the end-of-day quote audit and the weekday backup.
 - Recovers from crashes mid-session. A fill is final once its position file is written (an atomic replace), and a restarted session never opens or closes the same position twice.
-- Weekly backups to Cloud Storage: a `pg_dump` of the database and a mirror of the option-chain snapshots. The restore procedure is tested end to end on a migrated test database.
+- Weekday backups to Cloud Storage: a `pg_dump` of the database and a mirror of the option-chain snapshots. The restore procedure is tested end to end on a migrated test database.
 - The fakes used in unit tests run through the same contract tests as the real adapters, so they stay consistent with each other.
 
 ## Architecture
@@ -79,7 +79,7 @@ The backtester (Phase 9) will decide whether this ever moves beyond paper tradin
 | Phase | | |
 |---|---|---|
 | 0–5 | Domain, strategy, adapters, scanner, paper trading | done |
-| 6 | Postgres replica, sync job, weekly backup | done |
+| 6 | Postgres replica, sync job, daily backup | done |
 | 6.5 | Simulated fills from live quotes, replacing Alpaca paper orders | done |
 | 7 | Telegram notifications | next |
 | 8 | Dashboard (read-only access to the database) | planned |
@@ -111,7 +111,7 @@ src/evbot/
   app/        Scanner, TradingBot, PaperAccount
   adapters/   Alpaca, EarningsAPI, Finnhub, FRED, JSONL, Parquet, Postgres
 migrations/   Postgres schema
-scripts/      VM installer, weekly backup
+scripts/      VM installer, daily backup
 ```
 
 The strategy idea comes from a public earnings-calendar strategy. MIT license.

@@ -32,6 +32,7 @@ LastGood = dict[OptionContract, OptionQuote]  # each leg's last quote fit to tra
 class SessionSettings:
     exit_minutes_after_open: int
     scan_minutes_before_close: int
+    slow_scan_minutes: float  # a scan longer than this logs a WARNING
     entry_minutes_before_close: int
     entry_cutoff_minutes_before_close: int
     recheck_count: int
@@ -124,6 +125,7 @@ class TradingBot:
                     logger.error("no earnings calendar today: no scan and no entries")
                 else:
                     record = self.scanner.run(reports, ScanKind.SCHEDULED)
+                    self._warn_if_slow(record)
             if record is not None:
                 self._wait_until(entry_at)
                 self._enter(record, cutoff)
@@ -297,6 +299,16 @@ class TradingBot:
 
     # Entries
 
+    def _warn_if_slow(self, scan: ScanRecord) -> None:
+        took = scan.finished_at - scan.started_at
+        if took > timedelta(minutes=self.settings.slow_scan_minutes):
+            logger.warning(
+                "the scan took %.1f minutes (%d reports); past the entry time it delays the "
+                "re-checks and the entries",
+                took.total_seconds() / 60,
+                len(scan.signals),
+            )
+
     def _saved_scan(self, today: date) -> ScanRecord | None:
         done = [s for s in self.repository.scans_on(today) if s.kind is ScanKind.SCHEDULED]
         if not done:
@@ -340,7 +352,7 @@ class TradingBot:
             candidates.append(signal.event)
         latest = self._recheck(candidates, locks, cutoff)
         held_up = [latest[event.symbol] for event in candidates if event.symbol in latest]
-        self._in_rounds(held_up, cutoff, self._open, "entry")
+        self._in_rounds(held_up, cutoff, lambda s: self._open(s, cutoff), "entry")
 
     def _recheck(
         self,
@@ -383,7 +395,7 @@ class TradingBot:
                     latest[event.symbol] = signal
         return latest
 
-    def _open(self, signal: Signal) -> bool:
+    def _open(self, signal: Signal, cutoff: datetime) -> bool:
         """True when done (opened, or skipped for a reason a later quote does not change);
         False to try again with a later quote."""
         spread, event = signal.spread, signal.event
@@ -397,6 +409,9 @@ class TradingBot:
         quotes = self._quotes(symbol, spread.front.contract, spread.back.contract)
         if quotes is None:
             return False
+        if self.clock.now() >= cutoff:  # a slow fetch can start before it and end after
+            logger.warning("%s: not opened: its quotes came after the entry cutoff", symbol)
+            return True
         front, back = quotes
         problem = self.quote_check.problem(spread, OrderIntent.OPEN, front, back, self.clock.now())
         if problem is not None:

@@ -68,6 +68,7 @@ SESSIONS = dict(
 SETTINGS = SessionSettings(
     exit_minutes_after_open=15,
     scan_minutes_before_close=35,
+    slow_scan_minutes=5,
     entry_minutes_before_close=15,
     entry_cutoff_minutes_before_close=5,
     recheck_count=2,
@@ -426,6 +427,83 @@ def test_no_entry_after_the_cutoff(caplog: pytest.LogCaptureFixture) -> None:
 
     assert entries(h) == []
     assert "cutoff" in caplog.text
+
+
+@dataclass
+class SlowScan(ChangingMarketData):
+    """The first chain, so the scheduled scan, takes this many minutes to arrive."""
+
+    clock: AdvancingClock = field(kw_only=True)
+    minutes: float = field(kw_only=True)
+
+    def get_chain(self, symbol: str) -> ChainSnapshot:
+        if self.served == 0:
+            self.clock.wait(self.minutes * 60)
+        return super().get_chain(symbol)
+
+
+def slow_scan_harness(minutes: float) -> Harness:
+    clock = AdvancingClock(THU_MORNING)
+    return harness(market=SlowScan(SNAPSHOT, SNAPSHOT, clock=clock, minutes=minutes), clock=clock)
+
+
+SCAN_TO_ENTRY = SETTINGS.scan_minutes_before_close - SETTINGS.entry_minutes_before_close
+
+
+def test_a_scan_that_overruns_the_first_recheck_delays_the_entry_and_keeps_both_rechecks(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    h = slow_scan_harness(SCAN_TO_ENTRY + 2)
+
+    with caplog.at_level(logging.WARNING):
+        h.bot.run_session()
+
+    scheduled, first, second = h.repository.scans
+    assert first.started_at == scheduled.finished_at  # at once: its time has passed
+    assert second.started_at == first.started_at + timedelta(seconds=60)
+    (position,) = entries(h)
+    assert second.started_at <= position.entry.filled_at < at(THU, 15, 55)
+    assert f"the scan took {SCAN_TO_ENTRY + 2}.0 minutes" in caplog.text
+
+
+def test_a_scan_that_ends_after_the_cutoff_enters_nothing_and_the_session_finishes() -> None:
+    h = slow_scan_harness(SETTINGS.scan_minutes_before_close)
+
+    h.bot.run_session()  # returns: no exception
+
+    assert [s.kind for s in h.repository.scans] == [ScanKind.SCHEDULED]
+    assert entries(h) == []
+
+
+def test_a_scan_of_five_minutes_logs_no_warning(caplog: pytest.LogCaptureFixture) -> None:
+    h = slow_scan_harness(5)
+
+    with caplog.at_level(logging.WARNING):
+        h.bot.run_session()
+
+    assert "the scan took" not in caplog.text
+
+
+def test_an_entry_quote_that_arrives_after_the_cutoff_is_not_filled(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class HangingQuotes(ScriptedQuotes):
+        def get_leg_quotes(self, contracts: Any) -> Any:
+            self.clock.wait(600)
+            return super().get_leg_quotes(contracts)
+
+    fresh = {
+        ENTRY_FRONT: quote(ENTRY_FRONT, 1.00, 1.20),
+        ENTRY_BACK: quote(ENTRY_BACK, 3.00, 3.20),
+    }
+    clock = AdvancingClock(THU_MORNING)
+    h = harness(market=HangingQuotes(clock, [(THU_MORNING, fresh)]), clock=clock)
+
+    with caplog.at_level(logging.INFO):
+        h.bot.run_session()
+
+    assert entries(h) == []
+    assert "AAPL: not opened: its quotes came after the entry cutoff" in caplog.text
 
 
 def test_too_little_equity_for_one_contract_skips_with_a_reason(

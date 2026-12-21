@@ -15,6 +15,7 @@ entry_minutes_before_close = 15
 exit_minutes_after_open = 15
 session_start = "09:00"         # New York time; the trading session starts here (Phase 5)
 scan_minutes_before_close = 35
+slow_scan_minutes = 5           # a longer scan logs a WARNING
 entry_cutoff_minutes_before_close = 5   # no entry after this; exits retry a bad quote until then
 recheck_count = 2               # fresh looks at the candidates before entering
 recheck_gap_seconds = 60

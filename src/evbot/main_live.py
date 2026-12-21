@@ -279,6 +279,7 @@ def session_settings(config: StrategyConfig) -> SessionSettings:
     return SessionSettings(
         exit_minutes_after_open=schedule.exit_minutes_after_open,
         scan_minutes_before_close=schedule.scan_minutes_before_close,
+        slow_scan_minutes=schedule.slow_scan_minutes,
         entry_minutes_before_close=schedule.entry_minutes_before_close,
         entry_cutoff_minutes_before_close=schedule.entry_cutoff_minutes_before_close,
         recheck_count=schedule.recheck_count,

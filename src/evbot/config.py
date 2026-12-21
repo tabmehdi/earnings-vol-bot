@@ -29,6 +29,7 @@ class ScheduleConfig:
     exit_minutes_after_open: int
     session_start: str
     scan_minutes_before_close: int
+    slow_scan_minutes: float
     entry_cutoff_minutes_before_close: int
     recheck_count: int
     recheck_gap_seconds: float

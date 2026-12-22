@@ -581,6 +581,31 @@ def test_the_daily_audit_does_nothing_on_a_day_without_a_session(
 # The earnings calendar
 
 
+def test_the_calendar_shares_no_http_objects_with_alpaca_or_fred(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # An abandoned calendar download may still be using its own while the exits run.
+    built: list[Any] = []
+
+    def build(*arguments: Any) -> StubScanner:
+        built.extend(arguments)
+        return StubScanner()
+
+    monkeypatch.setattr(main_live, "build_trading_bot", lambda *_: StubBot())
+    monkeypatch.setenv("FRED_API_KEY", "fred-key")
+    monkeypatch.setattr(main_live, "load_dotenv", lambda: False)
+    monkeypatch.setenv("ALPACA_API_KEY", "key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
+    monkeypatch.setattr(main_live, "load_config", lambda: config_in(tmp_path))
+    monkeypatch.setattr(main_live, "build_scanner", build)
+
+    main_live.main(["session"])
+
+    _, _, alpaca_http, earnings, _, _, rates, _ = built
+    clients = [alpaca_http, earnings._http, rates._http]
+    assert len({id(c) for c in clients}) == len({id(c._session) for c in clients}) == 3
+
+
 def test_a_preview_without_an_earnings_key_stops_with_a_message(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

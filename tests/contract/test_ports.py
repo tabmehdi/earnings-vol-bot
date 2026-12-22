@@ -66,7 +66,7 @@ def alphavantage(folder: Path) -> AlphaVantageCalendar:
     http = json_client(lambda _: response(200, content=(header + row).encode()), max_retries=0)
     rules = FileRules(min_rows=1, max_bad_row_share=0.0)
     return AlphaVantageCalendar(
-        http, FixedClock(SCAN_TIME), "https://av.test/x", "key", folder, rules, 4, 10
+        http, FixedClock(SCAN_TIME), "https://av.test/x", "key", folder, rules, 4, 10, 5
     )
 
 

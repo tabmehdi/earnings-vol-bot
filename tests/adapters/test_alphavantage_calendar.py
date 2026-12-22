@@ -1,6 +1,10 @@
 import logging
 import os
+import threading
+import time
+from collections.abc import Iterator
 from datetime import date, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -49,23 +53,33 @@ GOOD = file_of(*REPORTS, *FILLER)
 class Service:
     """Alpha Vantage, answering with text and a status that a test can change."""
 
-    def __init__(self, folder: Path, text: str = GOOD, status: int = 200) -> None:
+    def __init__(
+        self,
+        folder: Path,
+        text: str = GOOD,
+        status: int = 200,
+        server: str | None = None,  # a real server's address, in place of the fake transport
+        max_fetch_seconds: float = 5.0,
+    ) -> None:
         self.text, self.status = text, status
         self.clock = AdvancingClock(NINE)
         self.folder = folder
         self.transport = FakeTransport(self._answer)
+        session = requests.Session() if server else session_on(self.transport)
         config = load_config().earnings
+        self.client = RequestsJsonHttpClient(
+            session, 5.0, config.max_retries, 1.0, sleep=lambda _: None
+        )
         self.calendar = AlphaVantageCalendar(
-            RequestsJsonHttpClient(
-                session_on(self.transport), 5.0, config.max_retries, 1.0, sleep=lambda _: None
-            ),
+            self.client,
             self.clock,
-            URL,
+            server or URL,
             KEY,
             folder,
             FileRules(config.min_rows, config.max_bad_row_share),
             config.max_copy_age_days,
             config.reuse_minutes,
+            max_fetch_seconds,
         )
 
     def _answer(self, request: SeenRequest) -> requests.Response:
@@ -238,3 +252,111 @@ def test_a_copy_that_cannot_be_kept_does_not_lose_the_download(
 
     assert service.calendar.events_on((MON, TUE)) == EVENTS
     assert "could not keep the earnings calendar copy" in caplog.text
+
+
+# Against a real local server: only real sockets show a slow or broken answer
+
+CAP = 0.5
+LATE = file_of(*FILLER)  # a good file, but not the one kept as a copy
+
+
+class TroubledServer(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        trouble = self.path.partition("?")[0].strip("/")
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n" % len(LATE)
+        try:
+            if trouble == "slow-headers":
+                self._drip(head)
+            elif trouble == "slow-body":
+                self.wfile.write(head + b"\r\n")
+                self._drip(LATE.encode())
+            elif trouble == "late":
+                time.sleep(2 * CAP)
+                self.wfile.write(head + b"\r\n" + LATE.encode())
+            elif trouble == "corrupt-gzip":
+                gzip = b"Content-Encoding: gzip\r\nContent-Length: 9\r\n\r\n"
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n" + gzip + b"not gzip!")
+            elif trouble == "redirects":
+                there = f"Location: /redirects?apikey={KEY}\r\nContent-Length: 0\r\n\r\n"
+                self.wfile.write(b"HTTP/1.1 302 Found\r\n" + there.encode())
+        except OSError:
+            pass  # the client gave up
+
+    def _drip(self, content: bytes) -> None:
+        for byte in content[:50]:  # ten seconds: far past the cap
+            self.wfile.write(bytes([byte]))
+            time.sleep(0.2)
+
+
+@pytest.fixture
+def server() -> Iterator[str]:
+    running = ThreadingHTTPServer(("127.0.0.1", 0), TroubledServer)
+    threading.Thread(target=running.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{running.server_port}"
+    running.shutdown()
+    running.server_close()
+
+
+def with_yesterdays_copy(folder: Path, address: str) -> Service:
+    service = Service(folder, server=address, max_fetch_seconds=CAP)
+    service.keep_copy(MON - timedelta(days=1))
+    return service
+
+
+@pytest.mark.parametrize("trouble", ["slow-body", "slow-headers"])
+def test_a_server_sending_byte_by_byte_costs_at_most_the_cap(
+    tmp_path: Path, server: str, caplog: pytest.LogCaptureFixture, trouble: str
+) -> None:
+    service = with_yesterdays_copy(tmp_path, f"{server}/{trouble}")
+    started = time.monotonic()
+
+    assert service.calendar.events_on((MON, TUE)) == EVENTS
+
+    assert time.monotonic() - started < CAP + 1
+    assert "no complete answer in 0.5 s" in caplog.text
+
+
+def test_without_a_copy_a_slow_server_is_a_calendar_error(tmp_path: Path, server: str) -> None:
+    service = Service(tmp_path, server=f"{server}/slow-body", max_fetch_seconds=CAP)
+
+    with pytest.raises(EarningsCalendarError, match="no complete answer"):
+        service.calendar.events_on((MON,))
+
+
+def test_an_answer_that_comes_after_the_cap_changes_no_file(
+    tmp_path: Path, server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = with_yesterdays_copy(tmp_path, f"{server}/late")
+    os.utime(service.keep_copy(MON), (0, 0))  # today's, from the morning
+    late: list[str] = []
+    get_text = service.client.get_text
+    monkeypatch.setattr(service.client, "get_text", lambda *a, **k: late.append(get_text(*a, **k)))
+    others = set(threading.enumerate())
+    before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
+
+    assert service.calendar.events_on((MON, TUE)) == EVENTS
+    for thread in set(threading.enumerate()) - others:
+        if thread.name == "earnings-download":
+            thread.join(5)
+
+    assert late == [LATE]  # the good file did arrive, too late
+    assert {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    ("trouble", "error"),
+    [("corrupt-gzip", "ContentDecodingError"), ("redirects", "TooManyRedirects")],
+)
+def test_any_requests_error_uses_the_copy_and_never_shows_the_url(
+    tmp_path: Path, server: str, caplog: pytest.LogCaptureFixture, trouble: str, error: str
+) -> None:
+    service = with_yesterdays_copy(tmp_path, f"{server}/{trouble}")
+
+    assert service.calendar.events_on((MON, TUE)) == EVENTS
+
+    ours = "".join(r.getMessage() for r in caplog.records if r.name.startswith("evbot"))
+    assert f"download failed ({error}); using the copy" in ours
+    assert KEY not in ours and "apikey" not in ours

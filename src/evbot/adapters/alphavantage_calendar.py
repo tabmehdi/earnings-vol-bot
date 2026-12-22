@@ -2,10 +2,14 @@ import csv
 import io
 import logging
 import os
+import queue
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
+
+import requests
 
 from evbot.adapters.http_client import HttpRequestError, TextGetter
 from evbot.domain.events import EarningsEvent, ReportTiming
@@ -89,7 +93,10 @@ class AlphaVantageCalendar:
         rules: FileRules,
         max_copy_age_days: int,
         reuse_minutes: float,
+        max_fetch_seconds: float,
     ) -> None:
+        """http must be the calendar's own: an abandoned download may still be using it while
+        the session goes on."""
         self._http = http
         self._clock = clock
         self._url = url
@@ -98,6 +105,7 @@ class AlphaVantageCalendar:
         self._rules = rules
         self._max_copy_age_days = max_copy_age_days
         self._reuse_seconds = reuse_minutes * 60
+        self._max_fetch_seconds = max_fetch_seconds
 
     def events_on(self, days: Sequence[date]) -> tuple[EarningsEvent, ...]:
         found, source = self._calendar()
@@ -138,14 +146,39 @@ class AlphaVantageCalendar:
     def _download(self) -> tuple[str, CalendarFile]:
         if not self._api_key:
             raise ValueError("no ALPHAVANTAGE_API_KEY")
-        params = {"function": "EARNINGS_CALENDAR", "horizon": "3month", "apikey": self._api_key}
-        text = self._http.get_text(self._url, params=params)
+        text = self._fetch(self._api_key)
         try:
             return text, self._rules.parse(text)
         except ValueError as error:
             # The service can repeat the key in its messages: never let it reach a log.
             shown = " ".join(text.replace(self._api_key, "***").split())[:200]
             raise ValueError(f"{error}: {shown!r}") from None
+
+    def _fetch(self, api_key: str) -> str:
+        """The answer, or an error once max_fetch_seconds have passed, retry included. The
+        HTTP timeout only limits each read, so a server sending a few bytes at a time could
+        hold up the exits for hours. The thread only hands over its answer: when that comes
+        too late, nobody reads it, and nothing is saved."""
+        answers: queue.SimpleQueue[str | Exception] = queue.SimpleQueue()
+        params = {"function": "EARNINGS_CALENDAR", "horizon": "3month", "apikey": api_key}
+
+        def download() -> None:
+            try:
+                answers.put(self._http.get_text(self._url, params=params))
+            except Exception as error:  # raised again below, in the session's thread
+                answers.put(error)
+
+        threading.Thread(target=download, name="earnings-download", daemon=True).start()
+        try:
+            answer = answers.get(timeout=self._max_fetch_seconds)
+        except queue.Empty:
+            raise ValueError(f"no complete answer in {self._max_fetch_seconds:g} s") from None
+        if isinstance(answer, requests.RequestException):
+            # Only its type: the message can hold the full URL, key included.
+            raise ValueError(type(answer).__name__) from None
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     def _newest_copy(self, today: date, problem: str) -> tuple[CalendarFile, str]:
         for age in range(self._max_copy_age_days + 1):

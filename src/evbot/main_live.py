@@ -150,6 +150,7 @@ def build_earnings(
         FileRules(earnings.min_rows, earnings.max_bad_row_share),
         earnings.max_copy_age_days,
         earnings.reuse_minutes,
+        earnings.max_fetch_seconds,
     )
 
 

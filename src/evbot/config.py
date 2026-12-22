@@ -117,6 +117,7 @@ class EarningsConfig:
     max_bad_row_share: float  # so is one with more malformed rows than this
     max_copy_age_days: int  # after a failed download, an older saved copy is not used
     reuse_minutes: float  # a file downloaded this recently is not downloaded again
+    max_fetch_seconds: float  # a download, its retry included, gets at most this
     retry_minutes: float
     refresh_minutes_before_close: int
 

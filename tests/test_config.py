@@ -38,6 +38,7 @@ def test_default_config_loads_the_earnings_schedule(monkeypatch: pytest.MonkeyPa
     assert (earnings.retry_minutes, earnings.refresh_minutes_before_close) == (60, 30)
     assert (earnings.min_rows, earnings.max_bad_row_share) == (1000, 0.01)
     assert (earnings.max_copy_age_days, earnings.max_retries) == (4, 1)
+    assert earnings.max_fetch_seconds == 60
 
 
 def test_default_config_loads_the_sync_settings(monkeypatch: pytest.MonkeyPatch) -> None:

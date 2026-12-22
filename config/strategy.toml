@@ -91,6 +91,7 @@ max_retries = 1                  # per download, after a timeout or a server err
 min_rows = 1000                  # fewer valid rows: the file is refused (1,702 on 2026-12-21)
 max_bad_row_share = 0.01         # more malformed rows than this: the file is refused
 max_copy_age_days = 4            # a failed download uses the newest saved copy up to this old
+max_fetch_seconds = 60           # real time for one download, its retry included; then the copy
 reuse_minutes = 10               # a restarted session does not download a file this recent again
 retry_minutes = 60               # with no usable copy, try again this often, and at the scan
 refresh_minutes_before_close = 30

@@ -280,8 +280,10 @@ class TroubledServer(BaseHTTPRequestHandler):
                 gzip = b"Content-Encoding: gzip\r\nContent-Length: 9\r\n\r\n"
                 self.wfile.write(b"HTTP/1.1 200 OK\r\n" + gzip + b"not gzip!")
             elif trouble == "redirects":
-                there = f"Location: /redirects?apikey={KEY}\r\nContent-Length: 0\r\n\r\n"
-                self.wfile.write(b"HTTP/1.1 302 Found\r\n" + there.encode())
+                there = f"Location: /redirects?apikey={KEY}\r\nContent-Length: 0\r\n"
+                # Announced, or requests may reuse the closed connection for the next redirect.
+                close = b"Connection: close\r\n\r\n"
+                self.wfile.write(b"HTTP/1.1 302 Found\r\n" + there.encode() + close)
         except OSError:
             pass  # the client gave up
 

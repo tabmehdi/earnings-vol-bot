@@ -2,7 +2,7 @@ from datetime import date, datetime, time, timedelta
 
 from evbot.adapters.http_client import HttpRequestError, JsonGetter
 from evbot.domain.market_time import NEW_YORK
-from evbot.ports.errors import TradingCalendarError
+from evbot.ports.errors import MarketClosedError, TradingCalendarError
 
 FETCH_RADIUS_DAYS = 14  # longer than any US market closure, so a nearby session is always found
 
@@ -44,7 +44,7 @@ class AlpacaTradingCalendar:
     def _session(self, day: date) -> tuple[datetime, datetime]:
         self._load_around(day)
         if day not in self._sessions:
-            raise TradingCalendarError(f"{day} is not a trading session")
+            raise MarketClosedError(f"{day} is not a trading session")
         return self._sessions[day]
 
     def _load_around(self, day: date) -> None:
@@ -66,6 +66,9 @@ class AlpacaTradingCalendar:
             raise TradingCalendarError(str(error)) from error
         except (KeyError, TypeError, ValueError) as error:
             raise TradingCalendarError(f"unexpected Alpaca calendar format: {error}") from error
+        if not rows and (end - start).days >= FETCH_RADIUS_DAYS:
+            # No closure lasts this long: a bad answer, not a closed market.
+            raise TradingCalendarError(f"Alpaca lists no session from {start} to {end}")
         self._covered.update(start + timedelta(days=i) for i in range((end - start).days + 1))
 
     @staticmethod

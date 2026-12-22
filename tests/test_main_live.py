@@ -18,6 +18,7 @@ from evbot.app.quote_audit import (
     SignalAudit,
 )
 from evbot.app.scanner import ScanUniverse
+from evbot.app.trading_bot import NoTradingCalendarError
 from evbot.config import StrategyConfig, load_config
 from evbot.domain.audit import CalendarPrint
 from evbot.domain.events import EarningsEvent, ReportTiming
@@ -32,7 +33,7 @@ from evbot.domain.signals import (
     Verdict,
 )
 from evbot.domain.spreads import CalendarSpread, Leg, Side
-from evbot.ports.errors import TradingCalendarError
+from evbot.ports.errors import MarketClosedError, TradingCalendarError
 from evbot.scan_lock import ScanLock
 from tests.fakes.ports import FixedClock
 from tests.fixtures.market import AS_OF, FRONT
@@ -323,6 +324,22 @@ def test_a_crashed_session_exits_1_so_systemd_restarts_it(
     assert "session boom" in session_log(tmp_path)
 
 
+def test_a_day_with_no_trading_calendar_exits_2_so_systemd_shows_it_failed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class NoCalendarBot(StubBot):
+        def run_session(self) -> None:
+            raise NoTradingCalendarError("no trading calendar all day")
+
+    with pytest.raises(SystemExit) as exit_info:
+        run_session_command(monkeypatch, tmp_path, NoCalendarBot())
+
+    assert exit_info.value.code == 2  # 1 would restart it just after midnight
+    assert "no trading calendar all day" in session_log(tmp_path)
+    (line,) = session_lines(tmp_path)
+    assert line["status"] == "failed"
+
+
 def test_a_second_session_the_same_day_exits_cleanly(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -521,7 +538,7 @@ class StubCalendar:
 
     def open_time(self, day: date) -> datetime:
         if self.closed:
-            raise TradingCalendarError(f"{day} is not a session")
+            raise MarketClosedError(f"{day} is not a session")
         return datetime.combine(day, time(9, 30), NEW_YORK)
 
     def close_time(self, day: date) -> datetime:
@@ -576,6 +593,20 @@ def test_the_daily_audit_does_nothing_on_a_day_without_a_session(
 
     assert run_daily_audit(monkeypatch, tmp_path, Holiday) == []
     assert "2026-11-23 is not a trading session" in capsys.readouterr().out
+
+
+def test_the_daily_audit_fails_when_the_trading_calendar_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    class Down(StubCalendar):
+        def open_time(self, day: date) -> datetime:
+            raise TradingCalendarError("HTTP 503")
+
+    with pytest.raises(SystemExit) as exit_info:
+        run_daily_audit(monkeypatch, tmp_path, Down)
+
+    assert "could not be read: HTTP 503" in str(exit_info.value.code)  # text: exit status 1
+    assert "nothing to audit" not in capsys.readouterr().out
 
 
 # The earnings calendar

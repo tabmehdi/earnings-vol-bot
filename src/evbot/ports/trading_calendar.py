@@ -3,6 +3,8 @@ from typing import Protocol
 
 
 class TradingCalendar(Protocol):
+    """Every method raises TradingCalendarError when the calendar cannot be read."""
+
     def previous_session(self, day: date) -> date:
         """Latest session strictly before day."""
         ...
@@ -16,9 +18,9 @@ class TradingCalendar(Protocol):
         ...
 
     def open_time(self, day: date) -> datetime:
-        """Timezone-aware open of a session; raises TradingCalendarError on a non-session."""
+        """Timezone-aware open of a session; raises MarketClosedError on a non-session."""
         ...
 
     def close_time(self, day: date) -> datetime:
-        """Timezone-aware close of a session; raises TradingCalendarError on a non-session."""
+        """Timezone-aware close of a session; raises MarketClosedError on a non-session."""
         ...

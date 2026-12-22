@@ -5,7 +5,7 @@ import pytest
 
 from evbot.app.trade_scheduler import TradeScheduler
 from evbot.domain.events import EarningsEvent, ReportTiming
-from evbot.ports.errors import TradingCalendarError
+from evbot.ports.errors import MarketClosedError
 from tests.fakes.ports import FakeTradingCalendar
 
 NEW_YORK = ZoneInfo("America/New_York")
@@ -77,7 +77,7 @@ def test_amc_on_an_early_close_enters_before_that_close() -> None:
 
 
 def test_amc_on_a_market_holiday_raises() -> None:
-    with pytest.raises(TradingCalendarError):
+    with pytest.raises(MarketClosedError):
         window_for(date(2026, 11, 26), ReportTiming.AMC)
 
 

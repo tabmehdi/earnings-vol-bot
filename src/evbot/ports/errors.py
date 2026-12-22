@@ -24,7 +24,11 @@ class MarketDataError(PortError):
 
 
 class TradingCalendarError(PortError):
-    pass
+    """The calendar could not be read: this says nothing about whether the market is open."""
+
+
+class MarketClosedError(PortError):
+    """The calendar was read, and the day is not a trading session."""
 
 
 class SnapshotError(PortError):

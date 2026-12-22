@@ -6,7 +6,7 @@ import pytest
 from requests import Response
 
 from evbot.adapters.alpaca_trading_calendar import AlpacaTradingCalendar
-from evbot.ports.errors import TradingCalendarError
+from evbot.ports.errors import MarketClosedError, TradingCalendarError
 from tests.fixtures.http import SeenRequest, json_client, response
 
 NEW_YORK = ZoneInfo("America/New_York")
@@ -63,7 +63,7 @@ def test_open_time_is_timezone_aware() -> None:
 def test_non_session_has_no_close_time() -> None:
     calendar, _ = calendar_returning(THANKSGIVING_WEEK)
 
-    with pytest.raises(TradingCalendarError):
+    with pytest.raises(MarketClosedError):
         calendar.close_time(date(2026, 11, 26))
 
 
@@ -93,6 +93,16 @@ def test_no_session_nearby_raises() -> None:
 
     with pytest.raises(TradingCalendarError):
         calendar.next_session(date(2026, 11, 24))
+
+
+def test_an_answer_with_no_sessions_is_unreadable_not_closed_and_is_asked_again() -> None:
+    calendar, seen = calendar_returning([])
+
+    for _ in range(2):
+        with pytest.raises(TradingCalendarError):
+            calendar.open_time(date(2026, 11, 24))
+
+    assert len(seen) == 2
 
 
 def test_http_failure_raises() -> None:

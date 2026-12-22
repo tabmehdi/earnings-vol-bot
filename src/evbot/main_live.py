@@ -39,7 +39,7 @@ from evbot.app.quote_audit import (
 from evbot.app.scanner import MARKET_DATA, QUOTE_FRESHNESS, Scanner, ScanUniverse
 from evbot.app.session_report import count_day
 from evbot.app.trade_scheduler import TradeScheduler
-from evbot.app.trading_bot import SessionSettings, TradingBot
+from evbot.app.trading_bot import NoTradingCalendarError, SessionSettings, TradingBot
 from evbot.config import MarketDataConfig, StrategyConfig, load_config
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.market_time import NEW_YORK
@@ -48,7 +48,7 @@ from evbot.domain.sessions import SessionRecord
 from evbot.domain.signals import FilterResult, ReasonCode, Signal, Verdict
 from evbot.domain.snapshots import DataFeeds
 from evbot.ports.earnings_calendar import EarningsCalendar
-from evbot.ports.errors import TradingCalendarError
+from evbot.ports.errors import MarketClosedError, TradingCalendarError
 from evbot.scan_lock import ScanLock
 from evbot.strategy.evaluator import SignalEvaluator
 from evbot.strategy.fill_model import FillModel, QuoteCheck
@@ -285,6 +285,8 @@ def session_settings(config: StrategyConfig) -> SessionSettings:
         recheck_gap_seconds=schedule.recheck_gap_seconds,
         quote_retry_seconds=config.fills.quote_retry_seconds,
         earnings_retry_minutes=config.earnings.retry_minutes,
+        calendar_retry_seconds=config.schedule.calendar_retry_seconds,
+        calendar_log_minutes=config.schedule.calendar_log_minutes,
         earnings_refresh_minutes_before_close=config.earnings.refresh_minutes_before_close,
     )
 
@@ -580,15 +582,20 @@ def _run_daily_audit(parser: argparse.ArgumentParser, day: date) -> None:
         calendar = AlpacaTradingCalendar(http, market.trading_base_url, key_id, secret_key)
         try:
             opens, closes = calendar.open_time(day), calendar.close_time(day)
-        except TradingCalendarError:
+            scan_day = calendar.previous_session(day)
+        except MarketClosedError:
             print(f"{day} is not a trading session; nothing to audit")
             return
+        except TradingCalendarError as error:
+            raise SystemExit(
+                f"quote audit {day} failed: the trading calendar could not be read: {error}"
+            ) from None
         auditor = build_quote_audit(config, session, key_id, secret_key)
         exits = auditor.audit(
             day,
             opens + EXIT_WINDOW[0],
             opens + EXIT_WINDOW[1],
-            scan_day=calendar.previous_session(day),
+            scan_day=scan_day,
             all_spreads=True,
         )
         entries = auditor.audit(
@@ -674,7 +681,8 @@ def _run_session(
     earnings_key: str | None,
     database_url: str | None = None,
 ) -> None:
-    """Exit code 1 lets systemd restart a crash; 2 (configuration) stops it. Every run,
+    """Exit code 1 lets systemd restart a crash; 2 (configuration, or a trading calendar down
+    all day) leaves the unit failed until the next timer start. Every run,
     whatever happens, appends one line to the sessions log: a stop by systemd (SIGTERM)
     becomes exit 143 through the same finally. With a database, every record written is
     copied to it within seconds by a background thread, which trading never waits on."""
@@ -727,6 +735,9 @@ def _run_session(
         logger.info("session finished")
     except SystemExit:
         raise
+    except NoTradingCalendarError as error:
+        logger.error("session failed: %s", error)
+        raise SystemExit(2) from None
     except Exception:
         logger.exception("session failed")
         raise SystemExit(1) from None

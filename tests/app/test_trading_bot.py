@@ -11,7 +11,7 @@ from evbot.app.paper_account import PaperAccount
 from evbot.app.scanner import SPREAD_LOCKED, Scanner
 from evbot.app.session_report import count_day
 from evbot.app.trade_scheduler import TradeScheduler
-from evbot.app.trading_bot import SessionSettings, TradingBot
+from evbot.app.trading_bot import NoTradingCalendarError, SessionSettings, TradingBot
 from evbot.config import DEFAULT_CONFIG_PATH, load_config
 from evbot.domain.events import EarningsEvent, ReportTiming
 from evbot.domain.marks import MarkPurpose
@@ -27,6 +27,7 @@ from evbot.strategy.risk import RiskManager
 from evbot.strategy.sizing import FixedRiskSizer
 from tests.fakes.ports import (
     AdvancingClock,
+    DownTradingCalendar,
     FakeEarningsCalendar,
     FakeMarketData,
     FakeTradingCalendar,
@@ -79,6 +80,8 @@ SETTINGS = SessionSettings(
     quote_retry_seconds=60,
     earnings_retry_minutes=60,
     earnings_refresh_minutes_before_close=30,
+    calendar_retry_seconds=60,
+    calendar_log_minutes=10,
 )
 SIZER = FixedRiskSizer(max_risk_per_trade_pct=0.02, max_contracts=10)
 RISK = RiskManager(
@@ -191,9 +194,10 @@ def harness(
     repository: InMemoryTradeRepository | None = None,
     equity: float = 100_000.0,
     clock: AdvancingClock | None = None,
+    calendar: FakeTradingCalendar | None = None,
 ) -> Harness:
     clock = clock or AdvancingClock(start)
-    calendar = FakeTradingCalendar(SESSIONS)
+    calendar = calendar or FakeTradingCalendar(SESSIONS)
     market = market or FakeMarketData({"AAPL": SNAPSHOT}, {"AAPL": HISTORY})
     repository = repository if repository is not None else InMemoryTradeRepository()
     scheduler = TradeScheduler(calendar, 16, 15)
@@ -308,6 +312,88 @@ def test_a_holiday_does_nothing() -> None:
     h.bot.run_session()
 
     assert h.repository.scans == [] and h.repository.positions == {}
+    assert h.clock.waited == []  # read once, and believed
+
+
+# An unreadable trading calendar is not a closed market
+
+
+def outage(
+    back_at: datetime | None, events: tuple[EarningsEvent, ...] = (), start: datetime = THU_MORNING
+) -> Harness:
+    """Thursday with a position due out at 9:45 and no trading calendar before back_at."""
+    clock = AdvancingClock(start)
+    repository = InMemoryTradeRepository()
+    repository.save_position(held_position())
+    return harness(
+        events=events,
+        market=ScriptedQuotes(clock, [(THU_MORNING, GOOD)]),
+        repository=repository,
+        clock=clock,
+        calendar=DownTradingCalendar(SESSIONS, clock, back_at),
+    )
+
+
+@pytest.mark.parametrize(
+    ("back_at", "exit_at"),
+    [(at(THU, 9, 30), at(THU, 9, 45)), (at(THU, 10, 30), at(THU, 10, 30))],
+)
+def test_the_session_resumes_when_the_trading_calendar_is_back(
+    back_at: datetime, exit_at: datetime
+) -> None:
+    h = outage(back_at)
+
+    h.bot.run_session()
+
+    exit_fill = closed(h).exit
+    assert exit_fill is not None and exit_fill.filled_at == exit_at
+    assert len(h.repository.scans) == 1  # and the rest of the day follows
+
+
+def test_a_calendar_outage_is_logged_in_full_once_then_every_10_minutes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    h = outage(at(THU, 9, 35))
+
+    with caplog.at_level(logging.INFO, logger="evbot.app.trading_bot"):
+        h.bot.run_session()
+
+    lines = [r for r in caplog.records if "trading calendar" in r.getMessage()]
+    assert [r.levelname for r in lines] == ["ERROR"] * 4 + ["INFO"]  # 9:00, 9:10, 9:20, 9:30
+    assert ["HTTP 503" in r.getMessage() for r in lines] == [True] + [False] * 4
+    assert "not a trading session" not in caplog.text
+
+
+def test_no_entry_when_the_trading_calendar_is_back_after_the_cutoff() -> None:
+    h = outage(at(THU, 15, 56), events=(AAPL,))
+
+    h.bot.run_session()
+
+    assert h.repository.scans == [] and entries(h) == []
+
+
+@pytest.mark.parametrize("back_at", [None, at(FRI, 0)])
+def test_a_calendar_down_all_day_fails_the_session_and_never_uses_the_next_day(
+    back_at: datetime | None,
+) -> None:
+    h = outage(back_at)
+
+    with pytest.raises(NoTradingCalendarError):
+        h.bot.run_session()
+
+    assert h.clock.now() == at(FRI, 0) and set(h.clock.waited) == {60}
+    assert len(h.repository.open_positions()) == 1
+
+
+def test_an_entry_is_retried_when_the_trading_calendar_cannot_be_read() -> None:
+    h = harness()
+    scheduler = TradeScheduler(DownTradingCalendar(SESSIONS, h.clock, at(THU, 15, 47)), 16, 15)
+    scanner = replace(h.bot.scanner, scheduler=scheduler)
+
+    replace(h.bot, scheduler=scheduler, scanner=scanner).run_session()
+
+    (position,) = entries(h)
+    assert position.entry.filled_at == at(THU, 15, 47)
 
 
 def test_no_session_runs_while_an_alpaca_paper_position_is_open(

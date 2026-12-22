@@ -15,7 +15,7 @@ from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.signals import LegPrices, Signal, Verdict
 from evbot.domain.trades import ALPACA_PAPER, Position
 from evbot.ports.clock import Clock
-from evbot.ports.errors import PortError, TradingCalendarError
+from evbot.ports.errors import MarketClosedError, PortError, TradingCalendarError
 from evbot.ports.market_data import MarketDataProvider
 from evbot.ports.trade_repository import TradeRepository
 from evbot.ports.trading_calendar import TradingCalendar
@@ -40,6 +40,12 @@ class SessionSettings:
     quote_retry_seconds: float  # a quote that cannot price a fill is fetched again this often
     earnings_retry_minutes: float  # a failed earnings calendar is fetched again this often
     earnings_refresh_minutes_before_close: int  # the calendar is fetched once more then
+    calendar_retry_seconds: float  # an unreadable trading calendar is asked again this often
+    calendar_log_minutes: float  # and logged again this often
+
+
+class NoTradingCalendarError(Exception):
+    """The trading calendar stayed unreadable until the New York day ended."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +68,9 @@ class TradingBot:
     calendar at all, the day has no scan and no entries (ERROR) and the exits go on: a
     calendar outage never stops the session.
 
-    Every time comes from that day's calendar, so early closes move the whole day earlier.
+    Every time comes from that day's trading calendar, so early closes move the whole day
+    earlier. Only a calendar that was read can say the market is closed; an unreadable one is
+    asked again until the New York day ends, then NoTradingCalendarError.
     Running it again on the same day (after a crash and a restart) resumes without
     duplicating a scan or a position.
     """
@@ -82,8 +90,8 @@ class TradingBot:
     def run_session(self) -> None:
         today = self.clock.now().astimezone(NEW_YORK).date()
         try:
-            opens, closes = self.calendar.open_time(today), self.calendar.close_time(today)
-        except TradingCalendarError:
+            opens, closes = self._session_hours(today)
+        except MarketClosedError:
             logger.info("%s is not a trading session; nothing to do", today)
             return
         alpaca = [p.position_id for p in self.repository.open_positions()
@@ -143,6 +151,35 @@ class TradingBot:
         except PortError as error:
             logger.warning("could not read equity: %s", error)
             return None
+
+    def _session_hours(self, today: date) -> tuple[datetime, datetime]:
+        """Today's open and close. An unreadable calendar is asked again until it answers or
+        the New York day ends: the session never goes on with yesterday's date."""
+        s = self.settings
+        next_log: datetime | None = None  # None: no failure so far
+        while True:
+            try:
+                hours = self.calendar.open_time(today), self.calendar.close_time(today)
+            except TradingCalendarError as error:
+                now = self.clock.now()
+                if next_log is None:
+                    logger.error(
+                        "the trading calendar could not be read, trying again every %g seconds: %s",
+                        s.calendar_retry_seconds,
+                        error,
+                    )
+                elif now >= next_log:
+                    logger.error("the trading calendar still cannot be read")
+                if next_log is None or now >= next_log:
+                    next_log = now + timedelta(minutes=s.calendar_log_minutes)
+                self.clock.wait(s.calendar_retry_seconds)
+                hours = None
+            if self.clock.now().astimezone(NEW_YORK).date() != today:
+                raise NoTradingCalendarError(f"the trading calendar was not read on {today}")
+            if hours is not None:
+                if next_log is not None:
+                    logger.info("the trading calendar is back; the session goes on")
+                return hours
 
     # Exits
 
@@ -254,7 +291,8 @@ class TradingBot:
         """The previous session's scheduled scan: its spreads are the ones exiting today."""
         try:
             previous = self.calendar.previous_session(today)
-        except TradingCalendarError:
+        except TradingCalendarError as error:
+            logger.warning("previous session unknown: trading calendar: %s", error)
             return None
         done = [s for s in self.repository.scans_on(previous) if s.kind is ScanKind.SCHEDULED]
         return done[-1] if done else None
@@ -407,7 +445,10 @@ class TradingBot:
         symbol = event.symbol
         try:
             window = self.scheduler.window_for(event)
-        except (PortError, ValueError) as error:
+        except TradingCalendarError as error:
+            logger.warning("%s: not opened yet: trading calendar: %s", symbol, error)
+            return False
+        except (MarketClosedError, ValueError) as error:
             logger.warning("%s: not opened: %s", symbol, error)
             return True
         quotes = self._quotes(symbol, spread.front.contract, spread.back.contract)

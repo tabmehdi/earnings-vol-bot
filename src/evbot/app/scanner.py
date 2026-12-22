@@ -11,7 +11,7 @@ from evbot.domain.signals import FilterResult, ReasonCode, Signal, Verdict
 from evbot.domain.spreads import CalendarSpread
 from evbot.ports.clock import Clock
 from evbot.ports.earnings_calendar import EarningsCalendar
-from evbot.ports.errors import MarketDataError, PortError, TradingCalendarError
+from evbot.ports.errors import MarketClosedError, MarketDataError, PortError, TradingCalendarError
 from evbot.ports.market_data import MarketDataProvider
 from evbot.ports.risk_free_rate import RiskFreeRateProvider
 from evbot.ports.snapshot_store import SnapshotStore
@@ -262,6 +262,9 @@ class Scanner:
         for event in events:
             try:
                 entries.append(self.scheduler.window_for(event).entry_at)
-            except (TradingCalendarError, ValueError):
+            except (MarketClosedError, ValueError):
                 continue  # unknown timing or no session: nothing to enter, so no deadline
+            except TradingCalendarError as error:  # only a note on the record: keep the scan
+                logger.warning("no entry deadline recorded: trading calendar: %s", error)
+                return None
         return min(entries, default=None)

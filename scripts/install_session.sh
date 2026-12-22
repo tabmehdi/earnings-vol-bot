@@ -73,7 +73,8 @@ ExecStart=${REPO_DIR}/.venv/bin/python -m evbot.main_live session
 # A crash restarts the session, which reconciles with the broker and resumes the day.
 Restart=on-failure
 RestartSec=60
-# Exit code 2 is a configuration problem (e.g. not a paper account): do not retry it.
+# Exit code 2: a configuration problem, or no trading calendar all day. Do not restart (it would
+# be a new day): the unit stays failed until the timer's next start.
 RestartPreventExitStatus=2
 TimeoutStopSec=120
 EOF

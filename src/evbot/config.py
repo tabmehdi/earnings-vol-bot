@@ -28,6 +28,8 @@ class ScheduleConfig:
     entry_minutes_before_close: int
     exit_minutes_after_open: int
     session_start: str
+    calendar_retry_seconds: float
+    calendar_log_minutes: float
     scan_minutes_before_close: int
     slow_scan_minutes: float
     entry_cutoff_minutes_before_close: int

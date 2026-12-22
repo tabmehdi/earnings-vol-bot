@@ -20,7 +20,7 @@ from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position
 from evbot.ports.clock import Clock
 from evbot.ports.earnings_calendar import EarningsCalendar
-from evbot.ports.errors import MarketDataError, SnapshotError, TradingCalendarError
+from evbot.ports.errors import MarketClosedError, MarketDataError, SnapshotError
 from evbot.ports.market_data import MarketDataProvider
 from evbot.ports.snapshot_store import SnapshotStore
 from evbot.ports.trade_repository import TradeRepository
@@ -172,7 +172,7 @@ def test_session_times_are_aware_and_ordered(trading_calendar: TradingCalendar) 
 
 
 def test_closed_day_has_no_times(trading_calendar: TradingCalendar) -> None:
-    with pytest.raises(TradingCalendarError):
+    with pytest.raises(MarketClosedError):
         trading_calendar.close_time(HOLIDAY)
 
 

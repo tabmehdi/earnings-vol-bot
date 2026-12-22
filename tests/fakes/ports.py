@@ -14,6 +14,7 @@ from evbot.domain.signals import ReasonCode
 from evbot.domain.snapshots import ChainSnapshot, DataFeeds
 from evbot.domain.trades import Position
 from evbot.ports.errors import (
+    MarketClosedError,
     MarketDataError,
     RiskFreeRateError,
     SnapshotError,
@@ -134,8 +135,36 @@ class FakeTradingCalendar:
 
     def _session(self, day: date) -> tuple[datetime, datetime]:
         if day not in self.sessions:
-            raise TradingCalendarError(f"{day} is not a session")
+            raise MarketClosedError(f"{day} is not a session")
         return self.sessions[day]
+
+
+@dataclass(frozen=True)
+class DownTradingCalendar(FakeTradingCalendar):
+    """Cannot be read before back_at; never comes back when it is None."""
+
+    clock: AdvancingClock
+    back_at: datetime | None
+
+    def previous_session(self, day: date) -> date:
+        self._check()
+        return super().previous_session(day)
+
+    def next_session(self, day: date) -> date:
+        self._check()
+        return super().next_session(day)
+
+    def sessions_between(self, start: date, end: date) -> tuple[date, ...]:
+        self._check()
+        return super().sessions_between(start, end)
+
+    def _session(self, day: date) -> tuple[datetime, datetime]:
+        self._check()
+        return super()._session(day)
+
+    def _check(self) -> None:
+        if self.back_at is None or self.clock.now() < self.back_at:
+            raise TradingCalendarError("calendar: HTTP 503")
 
 
 @dataclass(slots=True)

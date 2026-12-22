@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from evbot import main_live
+from evbot import commands, main_live, reports, wiring
 from evbot.app.quote_audit import (
     AuditReport,
     ContractAudit,
@@ -80,7 +80,7 @@ DATA_FAILURE = FilterResult("market_data", False, None, None, "AAPL: HTTP 403")
 def test_report_shows_metrics_verdict_stale_count_and_failed_filters() -> None:
     failed = FilterResult("avg_volume", False, 1.0, 2.0)
 
-    text = main_live.format_report(record(signal(Verdict.AVOID, failed, FRESHNESS)))
+    text = reports.format_report(record(signal(Verdict.AVOID, failed, FRESHNESS)))
 
     row = next(row for row in text.splitlines() if row.startswith("AAPL"))
     for expected in ("bmo", "avoid", "2,000,000", "1.50", "-0.00600", "4", "avg_volume"):
@@ -90,19 +90,19 @@ def test_report_shows_metrics_verdict_stale_count_and_failed_filters() -> None:
 def test_report_shows_why_metrics_were_unavailable() -> None:
     reason = FilterResult("metrics", False, None, None, detail="need 31 bars, have 5")
 
-    text = main_live.format_report(record(signal(Verdict.AVOID, reason, metrics=False)))
+    text = reports.format_report(record(signal(Verdict.AVOID, reason, metrics=False)))
 
     assert "need 31 bars" in text
 
 
 def test_report_shows_a_data_failure() -> None:
-    text = main_live.format_report(record(signal(Verdict.AVOID, DATA_FAILURE, metrics=False)))
+    text = reports.format_report(record(signal(Verdict.AVOID, DATA_FAILURE, metrics=False)))
 
     assert "AAPL: HTTP 403" in text
 
 
 def test_report_says_when_nothing_was_selected() -> None:
-    assert "No earnings" in main_live.format_report(record())
+    assert "No earnings" in reports.format_report(record())
 
 
 def test_universe_counts_reports_per_day_and_timing() -> None:
@@ -120,7 +120,7 @@ def test_universe_counts_reports_per_day_and_timing() -> None:
         ),
     )
 
-    lines = main_live.format_universe(universe).splitlines()
+    lines = reports.format_universe(universe).splitlines()
 
     assert "2026-11-19" in lines[0] and "BMO 1, AMC 2, UNKNOWN 0" in lines[0]
     assert "2026-11-20" in lines[1] and "BMO 1, AMC 0, UNKNOWN 1" in lines[1]
@@ -134,7 +134,7 @@ def test_summary_counts_verdicts_requests_and_timing() -> None:
         signal(Verdict.AVOID, DATA_FAILURE, metrics=False),
     )
 
-    text = main_live.format_summary(scan, alpaca_requests=700, earnings_requests=2)
+    text = reports.format_summary(scan, alpaca_requests=700, earnings_requests=2)
 
     assert "\n" not in text
     for expected in (
@@ -153,7 +153,7 @@ def test_summary_counts_verdicts_requests_and_timing() -> None:
 
 
 def test_parse_tickers_cleans_the_list() -> None:
-    assert main_live.parse_tickers(" aapl, MSFT,,nvda ") == ("AAPL", "MSFT", "NVDA")
+    assert commands.parse_tickers(" aapl, MSFT,,nvda ") == ("AAPL", "MSFT", "NVDA")
 
 
 # Commands, with the scanner stubbed out
@@ -203,6 +203,7 @@ def run_main(
     monkeypatch.setenv("ALPHAVANTAGE_API_KEY", "earnings-key")
     monkeypatch.setattr(main_live, "load_config", lambda: config_in(tmp_path))
     monkeypatch.setattr(main_live, "build_scanner", lambda *_: scanner)
+    monkeypatch.setattr(commands, "build_scanner", lambda *_: scanner)
     main_live.main(list(arguments))
 
 
@@ -357,13 +358,13 @@ def test_a_second_session_the_same_day_exits_cleanly(
 
 
 def test_a_window_is_two_new_york_times() -> None:
-    assert main_live.parse_window("15:15-15:55") == (time(15, 15), time(15, 55))
+    assert commands.parse_window("15:15-15:55") == (time(15, 15), time(15, 55))
 
 
 @pytest.mark.parametrize("text", ["15:15", "15:55-15:15", "3pm-4pm", "15:15-"])
 def test_a_bad_window_is_refused(text: str) -> None:
     with pytest.raises(ValueError):
-        main_live.parse_window(text)
+        commands.parse_window(text)
 
 
 def audited_report() -> AuditReport:
@@ -392,7 +393,7 @@ def audited_report() -> AuditReport:
 
 
 def test_the_audit_report_shows_quotes_trades_prints_and_the_width_table() -> None:
-    text = main_live.format_audit(audited_report())
+    text = reports.format_audit(audited_report())
 
     assert "BBY back" in text and "BBY261218C00097000" in text
     assert "bid 5.06 ask 7.24 mid 6.150 width 2.18" in text
@@ -415,11 +416,11 @@ def test_quote_audit_prints_the_report(
             asked.append((*arguments, options))
             return audited_report()
 
-    monkeypatch.setattr(main_live, "load_dotenv", lambda *_: False)
+    monkeypatch.setattr(commands, "load_dotenv", lambda *_: False)
     monkeypatch.setenv("ALPACA_API_KEY", "key")
     monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
-    monkeypatch.setattr(main_live, "load_config", lambda: config_in(tmp_path))
-    monkeypatch.setattr(main_live, "build_quote_audit", lambda *_: StubAudit())
+    monkeypatch.setattr(commands, "load_config", lambda: config_in(tmp_path))
+    monkeypatch.setattr(commands, "build_quote_audit", lambda *_: StubAudit())
 
     main_live.main(["quote-audit", "--date", "2026-11-23", "--symbols", "bby,dks"])
 
@@ -486,7 +487,7 @@ def test_the_bot_trades_the_paper_account_with_the_configured_fill_model() -> No
         market_data=None, repository=None, trading_calendar=None, scheduler=None
     )
 
-    bot = main_live.build_trading_bot(config, FixedClock(STARTED), scanner)  # type: ignore[arg-type]
+    bot = wiring.build_trading_bot(config, FixedClock(STARTED), scanner)  # type: ignore[arg-type]
 
     assert bot.account.model.fill_source == "sim-prior-2026-12"
     assert bot.account.starting_equity == 100_000
@@ -522,7 +523,7 @@ def test_the_preview_shows_a_reason_code_as_short_text() -> None:
         "market_data", False, None, None, code=ReasonCode.NO_CONTRACTS_NEAR_SPOT
     )
 
-    text = main_live.format_report(record(signal(Verdict.AVOID, screened, metrics=False)))
+    text = reports.format_report(record(signal(Verdict.AVOID, screened, metrics=False)))
 
     assert "no contracts within strike range" in text
 
@@ -558,12 +559,12 @@ def run_daily_audit(
             asked.append((day, start, end, options))
             return AuditReport(day, start, end, ())
 
-    monkeypatch.setattr(main_live, "load_dotenv", lambda *_: False)
+    monkeypatch.setattr(commands, "load_dotenv", lambda *_: False)
     monkeypatch.setenv("ALPACA_API_KEY", "key")
     monkeypatch.setenv("ALPACA_SECRET_KEY", "secret")
-    monkeypatch.setattr(main_live, "load_config", lambda: config_in(tmp_path))
-    monkeypatch.setattr(main_live, "AlpacaTradingCalendar", calendar)
-    monkeypatch.setattr(main_live, "build_quote_audit", lambda *_: StubAudit())
+    monkeypatch.setattr(commands, "load_config", lambda: config_in(tmp_path))
+    monkeypatch.setattr(commands, "AlpacaTradingCalendar", calendar)
+    monkeypatch.setattr(commands, "build_quote_audit", lambda *_: StubAudit())
     main_live.main(["quote-audit", "--daily", "--date", "2026-11-23"])
     return asked
 

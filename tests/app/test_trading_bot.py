@@ -21,10 +21,10 @@ from evbot.domain.scans import ScanKind, ScanRecord
 from evbot.domain.snapshots import ChainSnapshot, DataFeeds
 from evbot.domain.spreads import CalendarSpread, Leg, Side
 from evbot.domain.trades import Fill, Position
-from evbot.main_live import session_settings
 from evbot.ports.errors import EarningsCalendarError, MarketDataError
 from evbot.strategy.risk import RiskManager
 from evbot.strategy.sizing import FixedRiskSizer
+from evbot.wiring import session_settings
 from tests.fakes.ports import (
     AdvancingClock,
     DownTradingCalendar,

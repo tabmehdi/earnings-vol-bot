@@ -16,7 +16,7 @@ from evbot.adapters.http_client import RequestsJsonHttpClient
 from evbot.adapters.market_clock import MarketClock
 from evbot.config import load_config
 from evbot.domain.snapshots import DataFeeds
-from evbot.main_live import build_earnings, build_earnings_http
+from evbot.wiring import build_earnings, build_earnings_http
 
 pytestmark = pytest.mark.integration
 

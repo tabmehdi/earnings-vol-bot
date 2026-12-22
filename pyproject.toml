@@ -65,6 +65,8 @@ name = "Layers"
 type = "layers"
 layers = [
     "evbot.main_live | evbot.main_backtest | evbot.main_sync",
+    "evbot.commands",
+    "evbot.wiring | evbot.reports",
     "evbot.adapters | evbot.backtest",
     "evbot.app",
     "evbot.ports",

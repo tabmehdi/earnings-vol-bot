@@ -79,6 +79,7 @@ def test_the_first_failure_stops_the_copy_and_names_its_file(tmp_path: Path) -> 
 class FakeLock:
     held_elsewhere: bool = False
     taken: int = 0
+    released: int = 0
 
     def acquire(self) -> bool:
         if self.held_elsewhere:
@@ -87,7 +88,7 @@ class FakeLock:
         return True
 
     def release(self) -> None:
-        pass
+        self.released += 1
 
 
 @dataclass
@@ -199,11 +200,13 @@ def test_the_thread_copies_a_burst_of_writes_at_once_and_stop_copies_the_rest(
         on_write=lambda name: copier_box[0].notify(name),
         file_lock=file_lock,
     )
-    opener = Opener()
-    copier = worker(JsonlTradeRepository(tmp_path / "signals", tmp_path / "trades"), opener)
+    # As in the session, the reader shares the writer's lock: it never sees half a file.
+    reader = JsonlTradeRepository(tmp_path / "signals", tmp_path / "trades", file_lock=file_lock)
+    opener, sync_lock = Opener(), FakeLock()
+    copier = worker(reader, opener, sync_lock)
     copier_box.append(copier)
     copier.start()
-    assert eventually(lambda: opener.opened == 1)  # the startup copy (nothing yet)
+    assert eventually(lambda: sync_lock.released == 1)  # the startup copy is over (nothing yet)
 
     save_a_day(repo)  # seven writes in a burst
     assert eventually(lambda: len(opener.replica.saved) == 7)

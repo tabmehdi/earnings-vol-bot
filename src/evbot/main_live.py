@@ -681,7 +681,8 @@ def _run_session(
     clock = MarketClock()
     started = clock.now()
     today = started.date()
-    handlers = _log_to(Path(config.storage.logs_dir) / f"session_{today:%Y-%m-%d}.log")
+    log_path = Path(config.storage.logs_dir) / f"session_{today:%Y-%m-%d}.log"
+    handlers = _log_to(log_path, earnings_key)
     errors = _ErrorCount()
     logger.addHandler(errors)
     lock = ScanLock(Path(config.storage.locks_dir) / f"session_{today:%Y-%m-%d}.lock")
@@ -785,9 +786,21 @@ def _record_session(
         logger.exception("could not record the session")
 
 
-def _log_to(path: Path) -> list[logging.Handler]:
+class _KeyHidingFormatter(logging.Formatter):
+    """The earnings key travels in the URL, which an unexpected error's traceback can show."""
+
+    def __init__(self, key: str | None) -> None:
+        super().__init__("%(asctime)s %(levelname)s %(message)s")
+        self._key = key
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        return text.replace(self._key, "***") if self._key else text
+
+
+def _log_to(path: Path, earnings_key: str | None) -> list[logging.Handler]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    formatter = _KeyHidingFormatter(earnings_key)
     handlers: list[logging.Handler] = [
         logging.FileHandler(path, encoding="utf-8"),
         logging.StreamHandler(sys.stdout),

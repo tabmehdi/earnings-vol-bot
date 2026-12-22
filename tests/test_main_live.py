@@ -1,4 +1,5 @@
 import json
+import logging
 import signal as os_signal
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
@@ -293,6 +294,23 @@ def test_session_runs_the_bot_and_logs(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert bot.runs == 1
     assert "session started" in session_log(tmp_path)
     assert not list((tmp_path / "locks").glob("*.lock"))
+
+
+def test_the_session_log_never_shows_the_earnings_key_even_in_a_traceback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class LoggingBot(StubBot):
+        def run_session(self) -> None:
+            try:
+                raise ValueError("bad url https://av.test/query?apikey=earnings-key")
+            except ValueError:
+                logging.getLogger("evbot.app.trading_bot").exception("calendar failed")
+
+    run_session_command(monkeypatch, tmp_path, LoggingBot())
+
+    log = session_log(tmp_path)
+    assert "Traceback" in log and "apikey=***" in log
+    assert "earnings-key" not in log + capsys.readouterr().out
 
 
 def test_a_crashed_session_exits_1_so_systemd_restarts_it(

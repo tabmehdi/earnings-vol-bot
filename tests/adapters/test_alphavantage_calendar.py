@@ -27,6 +27,7 @@ REPORTS = [
     "KBH,KB HOME,2026-12-22,2026-11-30,1.19,USD,post-market",
     'AIV,"APARTMENT, INC",2026-12-21,2026-09-30,,USD,',
     "ODD,ODD CO,2026-12-21,2026-09-30,,USD,during-market",
+    "PAYX,PAYCHEX AGAIN,2026-12-22,2026-11-30,1.29,USD,",  # listed twice: the first one counts
 ]
 EVENTS = (
     EarningsEvent("AIV", MON, ReportTiming.UNKNOWN),
@@ -104,7 +105,7 @@ def test_each_download_logs_the_unknown_timings_of_each_day(
 
     (record,) = caplog.records
     assert record.getMessage() == (
-        "earnings calendar from Alpha Vantage: 1104 rows; "
+        "earnings calendar from Alpha Vantage: 1105 rows; "
         "2026-12-21: 2 reports, 2 UNKNOWN; 2026-12-22: 2 reports, 0 UNKNOWN"
     )
 
@@ -195,6 +196,16 @@ def test_a_failed_download_with_only_an_old_copy_is_an_error(service: Service) -
     with pytest.raises(EarningsCalendarError, match="no copy of the last 4 days"):
         service.calendar.events_on((MON, TUE))
 
+    assert service.calls == 2  # one retry, no more: 25 calls a day
+
+
+def test_a_stray_file_in_the_folder_is_ignored(service: Service) -> None:
+    os.utime(service.keep_copy(MON), (0, 0))
+    (service.folder / "2026-12-21_old.csv").write_text("by hand", encoding="utf-8")
+    service.status = 503
+
+    assert service.calendar.events_on((MON, TUE)) == EVENTS
+
 
 def test_a_damaged_copy_is_passed_over_for_the_one_before(service: Service) -> None:
     service.keep_copy(MON - timedelta(days=1), GOOD[:500])
@@ -227,12 +238,3 @@ def test_a_copy_that_cannot_be_kept_does_not_lose_the_download(
 
     assert service.calendar.events_on((MON, TUE)) == EVENTS
     assert "could not keep the earnings calendar copy" in caplog.text
-
-
-def test_a_download_makes_at_most_two_calls(service: Service) -> None:
-    service.status = 503
-
-    with pytest.raises(EarningsCalendarError):
-        service.calendar.events_on((MON, TUE))
-
-    assert service.calls == 2

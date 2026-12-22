@@ -4,7 +4,7 @@ import logging
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from evbot.adapters.http_client import HttpRequestError, TextGetter
@@ -103,21 +103,21 @@ class AlphaVantageCalendar:
         found, source = self._calendar()
         if found.skipped:
             logger.warning("earnings calendar: %d malformed rows skipped", found.skipped)
-        by_symbol: dict[tuple[date, str], EarningsEvent] = {}
+        listed: dict[date, dict[str, EarningsEvent]] = {day: {} for day in days}
         for event in found.events:
-            by_symbol.setdefault((event.report_date, event.symbol), event)
-        listed = {day: [e for (d, _), e in by_symbol.items() if d == day] for day in days}
+            if event.report_date in listed:
+                listed[event.report_date].setdefault(event.symbol, event)
         logger.info(
             "earnings calendar from %s: %d rows; %s",
             source,
             len(found.events),
             "; ".join(
                 f"{day}: {len(events)} reports, "
-                f"{sum(e.timing is ReportTiming.UNKNOWN for e in events)} UNKNOWN"
+                f"{sum(e.timing is ReportTiming.UNKNOWN for e in events.values())} UNKNOWN"
                 for day, events in listed.items()
             ),
         )
-        return tuple(event for events in listed.values() for event in events)
+        return tuple(event for events in listed.values() for event in events.values())
 
     def _calendar(self) -> tuple[CalendarFile, str]:
         now = self._clock.now()
@@ -148,11 +148,9 @@ class AlphaVantageCalendar:
             raise ValueError(f"{error}: {shown!r}") from None
 
     def _newest_copy(self, today: date, problem: str) -> tuple[CalendarFile, str]:
-        for path in sorted(self._folder.glob("[0-9]*-[0-9]*-[0-9]*.csv"), reverse=True):
-            age = (today - date.fromisoformat(path.stem)).days
-            if not 0 <= age <= self._max_copy_age_days:
-                continue
-            found = self._copy(path)
+        for age in range(self._max_copy_age_days + 1):
+            path = self._path(today - timedelta(days=age))
+            found = self._copy(path) if path.exists() else None
             if found is not None:
                 logger.warning(
                     "earnings calendar download failed (%s); using the copy of %s",

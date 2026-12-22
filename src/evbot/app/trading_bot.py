@@ -324,6 +324,9 @@ class TradingBot:
         except PortError as error:
             logger.warning("earnings calendar %s failed: %s", when, error)
             return None
+        except Exception:  # whatever breaks in the calendar, the exits must still run
+            logger.exception("earnings calendar %s failed unexpectedly", when)
+            return None
 
     def _retry_reports(self, reports: ScanUniverse | None, until: datetime) -> ScanUniverse | None:
         while reports is None:

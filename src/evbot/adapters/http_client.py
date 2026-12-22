@@ -69,9 +69,7 @@ class RequestsJsonHttpClient:
         return self._decoded(self._answer(url, params, headers), url)
 
     def get_text(self, url: str, params: Params | None = None) -> str:
-        response = self._answer(url, params, None)
-        self._refuse_errors(response, url)
-        return response.content.decode("utf-8-sig", errors="replace")
+        return self._answer(url, params, None).content.decode("utf-8-sig", errors="replace")
 
     def _answer(
         self, url: str, params: Params | None, headers: Mapping[str, str] | None
@@ -94,10 +92,12 @@ class RequestsJsonHttpClient:
             ) as error:
                 failure = f"{type(error).__name__} calling {url}"
             else:
-                if response.status_code not in RETRYABLE_STATUSES:
+                if response.status_code < 400:
                     return response
                 failure = f"HTTP {response.status_code} from {url}"
                 last_status, last_body = response.status_code, response.text[:500]
+                if response.status_code not in RETRYABLE_STATUSES:
+                    break
                 retry_after = self._retry_after(response)
             if attempt < self._max_retries:
                 self._sleep(retry_after or self._backoff_seconds * 2**attempt)
@@ -108,17 +108,7 @@ class RequestsJsonHttpClient:
             self._limiter.acquire()
 
     @staticmethod
-    def _refuse_errors(response: requests.Response, url: str) -> None:
-        if response.status_code >= 400:
-            raise HttpRequestError(
-                f"HTTP {response.status_code} from {url}",
-                response.status_code,
-                response.text[:500],
-            )
-
-    @classmethod
-    def _decoded(cls, response: requests.Response, url: str) -> Any:
-        cls._refuse_errors(response, url)
+    def _decoded(response: requests.Response, url: str) -> Any:
         if response.status_code == 204 or not response.content:
             return None
         try:

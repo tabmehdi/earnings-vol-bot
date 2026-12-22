@@ -1127,6 +1127,27 @@ def test_no_calendar_all_day_means_no_scan_but_the_exits_still_run(
     assert len(earnings.asked) == 8 and SETTINGS.earnings_retry_minutes == 60
 
 
+def test_an_unexpected_calendar_error_never_stops_the_exits(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class BrokenEarnings(FlakyEarnings):
+        def events_on(self, days: Sequence[date]) -> tuple[EarningsEvent, ...]:
+            raise ValueError("Invalid isoformat string: '2026-12-21_old'")
+
+    h, _ = exit_harness([(THU_MORNING, GOOD)])
+    with_earnings(h, BrokenEarnings(h.clock))
+
+    with caplog.at_level(logging.ERROR):
+        h.bot.run_session()  # returns: no exception
+
+    exit_fill = closed(h).exit
+    assert exit_fill is not None and exit_fill.filled_at == at(THU, 9, 45)
+    assert h.repository.scans == [] and entries(h) == []
+    first = caplog.records[0]
+    assert first.levelno == logging.ERROR and first.exc_info is not None
+    assert "earnings calendar at the session start failed unexpectedly" in first.getMessage()
+
+
 def test_a_session_restarted_after_the_scan_asks_no_calendar() -> None:
     h = harness()
     h.bot.run_session()

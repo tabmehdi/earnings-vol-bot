@@ -81,4 +81,4 @@ modules = ["evbot.adapters", "evbot.backtest"]
 name = "No SDKs in the core"
 type = "forbidden"
 source_modules = ["evbot.domain", "evbot.strategy", "evbot.ports", "evbot.app"]
-forbidden_modules = ["alpaca", "requests", "httpx", "sqlalchemy", "duckdb", "pandas", "psycopg"]
+forbidden_modules = ["alpaca", "requests", "httpx", "sqlalchemy", "duckdb", "pandas", "psycopg", "pyarrow", "dotenv"]

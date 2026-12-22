@@ -18,7 +18,7 @@
 ## What it does
 Options tend to get expensive right before earnings, because the market prices in a big move. Once the report is out, that implied volatility usually drops quickly, and a long calendar spread (selling the near expiry and buying a later one) is one way to profit from the drop.
 
-Every trading day the bot pulls the earnings calendar, scores each stock on volume, implied vs realized volatility and the shape of the term structure, and opens a calendar on the best candidates about 15 minutes before the close. It closes them 15 minutes into the next session, after the report. Fills are simulated at a price model based on the live bid-ask spread, plus commissions. Every decision is logged to local files, copied to Postgres within seconds and backed up once a week.
+Every trading day the bot pulls the earnings calendar, scores each stock on volume, implied vs realized volatility and the shape of the term structure, and opens a calendar on the best candidates about 15 minutes before the close. It closes them 15 minutes into the next session, after the report. Fills are simulated at a price model based on the live bid-ask spread, plus commissions. Every decision is logged to local files, copied to Postgres within seconds and backed up every weekday.
 
 ```mermaid
 flowchart LR
